@@ -10,6 +10,7 @@ pub mod models;
 pub mod pipeline;
 pub mod process;
 pub mod settings;
+pub mod title;
 
 pub use agy::{
     build_agy_json_schema, build_agy_prompt, compute_target_fps, format_quota_pause_message,
@@ -36,15 +37,21 @@ pub use kick::{
     DownloadProgressFn, KickClient, YtDlpKickClient, FORMAT_1080P, FORMAT_360P,
     FORMAT_SECTION_1080P,
 };
-pub use media::{build_filter_complex, FfmpegMedia, MediaInfo, MAX_ANALYSIS_PART_BYTES};
+pub use media::{
+    build_filter_complex, compute_larkcia_crop, FfmpegMedia, LarkciaCrop, MediaInfo,
+    MAX_ANALYSIS_PART_BYTES,
+};
 pub use models::{
     Clip, ClipCandidate, ClipEdit, ClipLayout, PipelineStep, ProgressEvent, Recording,
-    RecordingStatus, ScanResult,
+    RecordingStatus, ScanResult, DEFAULT_FOCUS_X,
 };
 pub use pipeline::{CoreConfig, CoreService};
 pub use process::{CommandOutput, ToolPaths};
 pub use settings::{
-    validate_agy_model, validate_channel_slug, validate_clip_times, validate_gemini_model,
-    validate_uuid, AnalysisBackend, CameraRect, Settings, DEFAULT_CHANNEL, DEFAULT_GEMINI_MODEL,
-    DEFAULT_MAX_CLIP_SEC, DEFAULT_MIN_CLIP_SEC, DEFAULT_POLL_INTERVAL_SEC,
+    validate_agy_model, validate_channel_slug, validate_clip_times, validate_focus_x,
+    validate_gemini_model, validate_uuid, AnalysisBackend, CameraRect, Settings, DEFAULT_CHANNEL,
+    DEFAULT_GEMINI_MODEL, DEFAULT_MAX_CLIP_SEC, DEFAULT_MIN_CLIP_SEC, DEFAULT_POLL_INTERVAL_SEC,
+};
+pub use title::{
+    render_title_png, sanitize_title_text, turkish_lowercase, write_title_png, RenderedTitle,
 };

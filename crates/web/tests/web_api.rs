@@ -122,8 +122,9 @@ impl TestHarness {
                     title: title.to_string(),
                     reason: "Komik tepki".to_string(),
                     score: 91,
+                    focus_x: 0.5,
                 }],
-                ClipLayout::Blur,
+                ClipLayout::Larkcia,
             )
             .expect("finish_analysis");
         let clip = clips[0].clone();
@@ -721,6 +722,53 @@ async fn oversized_json_body_is_rejected_and_scan_enqueue_flow_works() {
     assert_eq!(status, StatusCode::OK);
     let updated: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(updated["queued"], Value::Bool(true));
+}
+
+#[tokio::test]
+async fn recut_validates_focus_x_and_ui_exposes_larkcia_and_focus_slider() {
+    let harness = TestHarness::new(ApiKeySource::Missing, ToolsStatus::all_present());
+    let (_rec_id, clip) = harness.seed_clip("siyah giyme işi", b"mp4-bytes");
+
+    // Out-of-range focus_x -> 400 Bad Request
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/clips/{}/recut", clip.id))
+        .header(HOST, TEST_HOST)
+        .header(ORIGIN, TEST_ORIGIN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"start_sec":12,"end_sec":42,"layout":"larkcia","focus_x":1.5,"title":"siyah giyme işi"}"#,
+        ))
+        .unwrap();
+    let (status, _, _) = harness.send(req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Negative focus_x -> 400 Bad Request
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/clips/{}/recut", clip.id))
+        .header(HOST, TEST_HOST)
+        .header(ORIGIN, TEST_ORIGIN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"start_sec":12,"end_sec":42,"layout":"larkcia","focus_x":-0.1,"title":"siyah giyme işi"}"#,
+        ))
+        .unwrap();
+    let (status, _, _) = harness.send(req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Embedded UI includes larkcia option and focus slider label "Kadraj (sol - sağ)"
+    let (status, _, html) = harness.send(get_req("/", Some(TEST_HOST))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&html).contains(r#"value="larkcia""#));
+
+    let (status, _, js) = harness
+        .send(get_req("/static/app.js", Some(TEST_HOST)))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let js_str = String::from_utf8_lossy(&js);
+    assert!(js_str.contains("Kadraj (sol - sağ)"));
+    assert!(js_str.contains("focus_x"));
 }
 
 fn assert_security_headers(headers: &axum::http::HeaderMap) {

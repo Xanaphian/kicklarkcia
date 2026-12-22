@@ -4,7 +4,7 @@
 
 Varsayılan modda **API anahtarı gerekmez**. Kaydın tamamı analiz için yalnızca 360p indirilir; 1080p yalnızca seçilen kliplerin kesildiği kısa aralıklar için indirilir (istenirse Ayarlar'dan "Tüm yayını 1080p indir" açılabilir).
 
-Klipler hiçbir platformda kendiliğinden paylaşılmaz; inceleme, başlangıç/bitiş düzeltme, düzen değiştirme (`blur` veya `split`), indirme ve silme işlemleri tamamen yerel web arayüzünden yapılır.
+Klipler hiçbir platformda kendiliğinden paylaşılmaz; inceleme, başlangıç/bitiş düzeltme, kadraj ayarı (`focus_x`), düzen değiştirme (`larkcia`, `blur` veya `split`), indirme ve silme işlemleri tamamen yerel web arayüzünden yapılır.
 
 ## Gereksinimler
 
@@ -84,3 +84,7 @@ $env:GEMINI_API_KEY = "BURAYA_ANAHTARINIZ"
 ```
 
 Anahtar yalnızca bellekten okunur; veritabanına, loglara veya web yanıtlarına yazılmaz.
+
+## Yazı tipi lisansı
+
+`larkcia` düzenindeki klip başlıkları için gömülü **Rubik** değişken yazı tipi (`crates/core/assets/rubik/Rubik-wght.ttf`, The Rubik Project Authors) kullanılmaktadır. Bu yazı tipi **SIL Open Font License 1.1 (OFL)** altında lisanslanmıştır; tam lisans metni `crates/core/assets/rubik/OFL.txt` dosyasında yer alır.

@@ -214,7 +214,9 @@
   }
 
   function layoutLabel(layout) {
-    return layout === "split" ? "Bölünmüş" : "Bulanık";
+    if (layout === "larkcia") return "Larkcia";
+    if (layout === "split") return "Bölünmüş";
+    return "Bulanık";
   }
 
   function isQuotaPausedRecording(rec) {
@@ -557,6 +559,7 @@
     const startId = "clip-start-" + clip.id;
     const endId = "clip-end-" + clip.id;
     const layoutId = "clip-layout-" + clip.id;
+    const focusId = "clip-focus-" + clip.id;
     const titleInputId = "clip-title-input-" + clip.id;
 
     const startField = document.createElement("div");
@@ -593,16 +596,42 @@
     const layoutSelect = document.createElement("select");
     layoutSelect.id = layoutId;
     layoutSelect.className = "select-input";
+    const optLarkcia = document.createElement("option");
+    optLarkcia.value = "larkcia";
+    optLarkcia.textContent = "Başlıklı dikey (larkcia)";
     const optBlur = document.createElement("option");
     optBlur.value = "blur";
     optBlur.textContent = "Bulanık arka plan";
     const optSplit = document.createElement("option");
     optSplit.value = "split";
     optSplit.textContent = "Bölünmüş (kamera + oyun)";
+    layoutSelect.appendChild(optLarkcia);
     layoutSelect.appendChild(optBlur);
     layoutSelect.appendChild(optSplit);
     layoutField.appendChild(layoutLabelEl);
     layoutField.appendChild(layoutSelect);
+
+    const focusField = document.createElement("div");
+    focusField.className = "clip-field clip-edit-full";
+    const focusHead = document.createElement("div");
+    focusHead.className = "clip-field-head";
+    const focusLabelEl = document.createElement("label");
+    focusLabelEl.htmlFor = focusId;
+    focusLabelEl.textContent = "Kadraj (sol - sağ)";
+    const focusValueEl = document.createElement("span");
+    focusValueEl.className = "focus-value";
+    focusValueEl.textContent = "%50";
+    focusHead.appendChild(focusLabelEl);
+    focusHead.appendChild(focusValueEl);
+    const focusInput = document.createElement("input");
+    focusInput.id = focusId;
+    focusInput.type = "range";
+    focusInput.min = "0";
+    focusInput.max = "100";
+    focusInput.step = "1";
+    focusInput.className = "range-input";
+    focusField.appendChild(focusHead);
+    focusField.appendChild(focusInput);
 
     const titleField = document.createElement("div");
     titleField.className = "clip-field clip-edit-full";
@@ -620,6 +649,7 @@
     editGrid.appendChild(startField);
     editGrid.appendChild(endField);
     editGrid.appendChild(layoutField);
+    editGrid.appendChild(focusField);
     editGrid.appendChild(titleField);
 
     const formErrorEl = document.createElement("div");
@@ -676,6 +706,8 @@
       startInput,
       endInput,
       layoutSelect,
+      focusInput,
+      focusValueEl,
       titleInput,
       formErrorEl,
       btnRecut,
@@ -694,9 +726,15 @@
     endInput.addEventListener("input", markDirty);
     layoutSelect.addEventListener("change", markDirty);
     titleInput.addEventListener("input", markDirty);
+    focusInput.addEventListener("input", function () {
+      ctrl.focusValueEl.textContent = "%" + ctrl.focusInput.value;
+      markDirty();
+    });
 
-    form.addEventListener("submit", async function (ev) {
-      ev.preventDefault();
+    const submitRecut = async function () {
+      if (ctrl.btnRecut.disabled) {
+        return;
+      }
       ctrl.formErrorEl.hidden = true;
 
       const startParsed = parseTimeInput(ctrl.startInput.value);
@@ -732,7 +770,10 @@
         return;
       }
 
+      const focusX = Math.max(0, Math.min(1, Number(ctrl.focusInput.value) / 100));
+
       ctrl.btnRecut.disabled = true;
+      ctrl.focusInput.disabled = true;
       ctrl.btnRecut.textContent = "Gönderiliyor...";
 
       try {
@@ -742,6 +783,7 @@
             start_sec: startParsed.seconds,
             end_sec: endParsed.seconds,
             layout: ctrl.layoutSelect.value,
+            focus_x: focusX,
             title: cleanTitle,
           },
         });
@@ -751,8 +793,19 @@
         ctrl.formErrorEl.textContent = err.message;
         ctrl.formErrorEl.hidden = false;
         ctrl.btnRecut.disabled = false;
+        ctrl.focusInput.disabled = false;
         ctrl.btnRecut.textContent = "Yeniden kes";
       }
+    };
+
+    focusInput.addEventListener("change", function () {
+      ctrl.focusValueEl.textContent = "%" + ctrl.focusInput.value;
+      submitRecut();
+    });
+
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      submitRecut();
     });
 
     btnDelete.addEventListener("click", function () {
@@ -801,6 +854,11 @@
       ctrl.startInput.value = formatTimestamp(clip.start_sec);
       ctrl.endInput.value = formatTimestamp(clip.end_sec);
       ctrl.layoutSelect.value = clip.layout;
+      const focusPct = Math.round(
+        Math.max(0, Math.min(1, Number.isFinite(clip.focus_x) ? clip.focus_x : 0.5)) * 100
+      );
+      ctrl.focusInput.value = String(focusPct);
+      ctrl.focusValueEl.textContent = "%" + focusPct;
       ctrl.titleInput.value = clip.title;
     }
 
@@ -811,6 +869,7 @@
       ctrl.recutNoticeEl.textContent = "Yeniden kesiliyor... Mevcut klip bu sırada izlenebilir.";
       ctrl.recutNoticeEl.hidden = false;
       ctrl.btnRecut.disabled = true;
+      ctrl.focusInput.disabled = true;
       ctrl.btnRecut.textContent = "Kesiliyor...";
       ctrl.btnDelete.disabled = true;
     } else if (recut && recut.status === "failed") {
@@ -819,11 +878,13 @@
         "Yeniden kesme başarısız oldu: " + (recut.error || "Bilinmeyen hata.");
       ctrl.recutNoticeEl.hidden = false;
       ctrl.btnRecut.disabled = false;
+      ctrl.focusInput.disabled = false;
       ctrl.btnRecut.textContent = "Yeniden kes";
       ctrl.btnDelete.disabled = false;
     } else {
       ctrl.recutNoticeEl.hidden = true;
       ctrl.btnRecut.disabled = false;
+      ctrl.focusInput.disabled = false;
       ctrl.btnRecut.textContent = "Yeniden kes";
       ctrl.btnDelete.disabled = false;
     }
@@ -1277,7 +1338,7 @@
     dom.settingAgyModel.value = s.agy_model || "";
     dom.settingModel.value = s.gemini_model || "";
     dom.settingFullHd.checked = Boolean(s.full_hd_download);
-    dom.settingLayout.value = s.default_layout || "blur";
+    dom.settingLayout.value = s.default_layout || "larkcia";
     dom.settingMinClip.value = String(s.min_clip_sec);
     dom.settingMaxClip.value = String(s.max_clip_sec);
 

@@ -29,7 +29,7 @@ use crate::models::{
     ScanResult,
 };
 use crate::process::ToolPaths;
-use crate::settings::{validate_clip_times, AnalysisBackend, Settings};
+use crate::settings::{validate_clip_times, validate_focus_x, AnalysisBackend, Settings};
 
 const SECTION_PADDING_SEC: f64 = 5.0;
 const SECTION_DURATION_TOLERANCE_SEC: f64 = 2.0;
@@ -84,7 +84,7 @@ pub struct CoreService {
     work_notify: Arc<Notify>,
     progress_tx: broadcast::Sender<ProgressEvent>,
     latest_progress: Arc<RwLock<Option<ProgressEvent>>>,
-    recut_nonce: AtomicU64,
+    recut_nonce: Arc<AtomicU64>,
 }
 
 impl CoreService {
@@ -160,7 +160,7 @@ impl CoreService {
             work_notify: Arc::new(Notify::new()),
             progress_tx,
             latest_progress: Arc::new(RwLock::new(None)),
-            recut_nonce: AtomicU64::new(1),
+            recut_nonce: Arc::new(AtomicU64::new(1)),
         })
     }
 
@@ -250,6 +250,8 @@ impl CoreService {
             CoreError::NotFound(format!("Kayıt bulunamadı (id={}).", clip.recording_id))
         })?;
 
+        validate_focus_x(edit.focus_x)?;
+
         let clean_title = match edit.title {
             Some(raw) => {
                 let trimmed = raw.trim().to_string();
@@ -262,6 +264,7 @@ impl CoreService {
             }
             None => None,
         };
+        let effective_title = clean_title.as_deref().unwrap_or(&clip.title);
 
         let settings = self.db.get_settings()?;
         let final_path = self.clip_path_for_id(clip.id);
@@ -292,6 +295,8 @@ impl CoreService {
                     edit.end_sec,
                     edit.layout,
                     settings.camera_rect,
+                    edit.focus_x,
+                    effective_title,
                 )
                 .await?;
 
@@ -300,12 +305,14 @@ impl CoreService {
                 edit.start_sec,
                 edit.end_sec,
                 edit.layout,
+                edit.focus_x,
                 clean_title.as_deref(),
                 None,
             );
         }
 
-        // Default mode: reuse stored 1080p section if it covers the new range, else fetch new range.
+        // Default mode: reuse stored 1080p section if it covers the new range (or if times are unchanged),
+        // else fetch new range.
         let video_duration = match recording.duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
             Some(d) => Some(d),
             None => {
@@ -350,6 +357,8 @@ impl CoreService {
                     rel_end,
                     edit.layout,
                     settings.camera_rect,
+                    edit.focus_x,
+                    effective_title,
                 )
                 .await?;
 
@@ -358,6 +367,7 @@ impl CoreService {
                 edit.start_sec,
                 edit.end_sec,
                 edit.layout,
+                edit.focus_x,
                 clean_title.as_deref(),
                 None,
             );
@@ -389,6 +399,8 @@ impl CoreService {
                 rel_end,
                 edit.layout,
                 settings.camera_rect,
+                edit.focus_x,
+                effective_title,
             )
             .await;
 
@@ -407,6 +419,7 @@ impl CoreService {
             edit.start_sec,
             edit.end_sec,
             edit.layout,
+            edit.focus_x,
             clean_title.as_deref(),
             Some((sec_start, sec_end)),
         )
@@ -919,19 +932,34 @@ impl CoreService {
             .map(|c| c.id)
             .collect();
         let total = clip_ids.len();
+        let mut pending_prefetch: Option<PendingPrefetch> = None;
 
-        for (idx, clip_id) in clip_ids.into_iter().enumerate() {
+        for (idx, &clip_id) in clip_ids.iter().enumerate() {
+            // Await prefetch for this clip before acquiring recut_lock so concurrent
+            // delete/edit operations are never blocked behind a background download.
+            let prefetched_for_this = if pending_prefetch
+                .as_ref()
+                .is_some_and(|p| p.clip_id == clip_id)
+            {
+                let pending = pending_prefetch.take().unwrap();
+                Some(pending.await_result().await?)
+            } else {
+                None
+            };
+
             // Take recut_lock per clip and re-read from DB so concurrent edits/deletes are never overwritten.
             let _recut_guard = self.recut_lock.lock().await;
 
             let Some(clip) = self.db.get_clip(clip_id)? else {
                 info!(clip_id, "Klip kesim sırasında silinmiş, atlanıyor");
+                cleanup_prefetched_temp(prefetched_for_this).await;
                 continue;
             };
 
             let final_path = self.clip_path_for_id(clip.id);
             if clip.cut_done && final_path.exists() {
                 info!(clip_id = clip.id, "Klip zaten kesilmiş, atlanıyor");
+                cleanup_prefetched_temp(prefetched_for_this).await;
                 continue;
             }
 
@@ -950,6 +978,7 @@ impl CoreService {
             let tmp_path = self.clip_tmp_path_for_id(clip.id);
 
             if let Some((ref source_path, ref source_info)) = full_hd_source {
+                cleanup_prefetched_temp(prefetched_for_this).await;
                 self.media
                     .cut_clip(
                         source_path,
@@ -960,6 +989,8 @@ impl CoreService {
                         clip.end_sec,
                         clip.layout,
                         settings.camera_rect,
+                        clip.focus_x,
+                        &clip.title,
                     )
                     .await?;
             } else {
@@ -968,16 +999,64 @@ impl CoreService {
                     .try_reuse_existing_section(&clip, &section_path, clip.start_sec, clip.end_sec)
                     .await
                 {
-                    Some(reused) => reused,
+                    Some(reused) => {
+                        cleanup_prefetched_temp(prefetched_for_this).await;
+                        reused
+                    }
                     None => {
-                        let (sec_start, sec_end) = compute_padded_section_range(
-                            clip.start_sec,
-                            clip.end_sec,
-                            latest_rec.duration_sec,
-                        );
-                        let (tmp_section, sec_info) = self
-                            .fetch_and_verify_section(&latest_rec, clip.id, sec_start, sec_end)
-                            .await?;
+                        let usable_prefetched = match prefetched_for_this {
+                            Some(prefetched) => match prefetched.result {
+                                Ok((tmp_section, sec_info)) => {
+                                    let covers_current = clip.start_sec + 1e-3
+                                        >= prefetched.sec_start
+                                        && clip.end_sec <= prefetched.sec_end + 1e-3
+                                        && (clip.end_sec - prefetched.sec_start)
+                                            <= sec_info.duration_sec + 0.5;
+                                    if covers_current {
+                                        Some((
+                                            tmp_section,
+                                            sec_info,
+                                            prefetched.sec_start,
+                                            prefetched.sec_end,
+                                        ))
+                                    } else {
+                                        let _ = remove_file_if_exists(&tmp_section).await;
+                                        None
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(p) = pending_prefetch.take() {
+                                        p.abort_and_wait().await;
+                                    }
+                                    return Err(err);
+                                }
+                            },
+                            None => None,
+                        };
+
+                        let (tmp_section, sec_info, sec_start, sec_end) = match usable_prefetched {
+                            Some(ready) => ready,
+                            None => {
+                                // Enforce strictly at most one download at a time.
+                                if let Some(p) = pending_prefetch.take() {
+                                    p.abort_and_wait().await;
+                                }
+                                let (sec_start, sec_end) = compute_padded_section_range(
+                                    clip.start_sec,
+                                    clip.end_sec,
+                                    latest_rec.duration_sec,
+                                );
+                                let (tmp_section, sec_info) = self
+                                    .fetch_and_verify_section(
+                                        &latest_rec,
+                                        clip.id,
+                                        sec_start,
+                                        sec_end,
+                                    )
+                                    .await?;
+                                (tmp_section, sec_info, sec_start, sec_end)
+                            }
+                        };
 
                         if let Some(parent) = section_path.parent() {
                             tokio::fs::create_dir_all(parent).await?;
@@ -988,6 +1067,13 @@ impl CoreService {
                     }
                 };
 
+                // Start prefetching the next clip's section while this clip is being encoded
+                // (at most one download and one encode at a time).
+                if pending_prefetch.is_none() {
+                    pending_prefetch =
+                        self.spawn_next_section_prefetch(&latest_rec, &clip_ids[idx + 1..]);
+                }
+
                 let (rel_start, rel_end) = compute_section_offsets(
                     clip.start_sec,
                     clip.end_sec,
@@ -995,7 +1081,8 @@ impl CoreService {
                     sec_info.duration_sec,
                 );
 
-                self.media
+                let cut_res = self
+                    .media
                     .cut_clip(
                         &section_path,
                         &sec_info,
@@ -1005,11 +1092,23 @@ impl CoreService {
                         rel_end,
                         clip.layout,
                         settings.camera_rect,
+                        clip.focus_x,
+                        &clip.title,
                     )
-                    .await?;
+                    .await;
+                if let Err(err) = cut_res {
+                    if let Some(p) = pending_prefetch.take() {
+                        p.abort_and_wait().await;
+                    }
+                    return Err(err);
+                }
             }
 
             self.db.mark_clip_cut_done(clip.id)?;
+        }
+
+        if let Some(p) = pending_prefetch.take() {
+            p.abort_and_wait().await;
         }
 
         self.cleanup_work_dir(recording.id).await;
@@ -1018,6 +1117,70 @@ impl CoreService {
         self.db.mark_recording_done(recording.id, &done_msg)?;
         self.emit_progress(recording.id, RecordingStatus::Done, 100.0, done_msg);
         Ok(())
+    }
+
+    fn spawn_next_section_prefetch(
+        &self,
+        recording: &Recording,
+        remaining_clip_ids: &[i64],
+    ) -> Option<PendingPrefetch> {
+        for &next_id in remaining_clip_ids {
+            let Ok(Some(next_clip)) = self.db.get_clip(next_id) else {
+                continue;
+            };
+            if next_clip.cut_done && self.clip_path_for_id(next_clip.id).exists() {
+                continue;
+            }
+            // If the clip already appears to have a stored section covering its range, skip prefetching it.
+            let next_sec_path = self.section_path_for_id(next_clip.id);
+            if let (Some(ss), Some(se)) = (next_clip.section_start_sec, next_clip.section_end_sec) {
+                if next_sec_path.exists()
+                    && next_clip.start_sec + 1e-3 >= ss
+                    && next_clip.end_sec <= se + 1e-3
+                {
+                    continue;
+                }
+            }
+
+            let (sec_start, sec_end) = compute_padded_section_range(
+                next_clip.start_sec,
+                next_clip.end_sec,
+                recording.duration_sec,
+            );
+            let kick = self.kick.clone();
+            let media = self.media.clone();
+            let work_dir = self.work_dir_for_id(recording.id);
+            let recut_nonce = self.recut_nonce.clone();
+            let channel = recording.channel.clone();
+            let kick_id = recording.kick_id.clone();
+            let target_clip_id = next_clip.id;
+
+            let handle = tokio::spawn(async move {
+                let result = fetch_and_verify_section_inner(
+                    &*kick,
+                    &media,
+                    &work_dir,
+                    &recut_nonce,
+                    &channel,
+                    &kick_id,
+                    target_clip_id,
+                    sec_start,
+                    sec_end,
+                )
+                .await;
+                PrefetchedSection {
+                    sec_start,
+                    sec_end,
+                    result,
+                }
+            });
+
+            return Some(PendingPrefetch {
+                clip_id: target_clip_id,
+                handle: Some(handle),
+            });
+        }
+        None
     }
 
     async fn try_reuse_existing_section(
@@ -1031,13 +1194,17 @@ impl CoreService {
         if !section_path.exists() {
             return None;
         }
-        if target_start + 1e-3 < sec_start || target_end > sec_end + 1e-3 {
+        let times_unchanged = (target_start - clip.start_sec).abs() <= 1e-3
+            && (target_end - clip.end_sec).abs() <= 1e-3;
+        if !times_unchanged && (target_start + 1e-3 < sec_start || target_end > sec_end + 1e-3) {
             return None;
         }
         let info = self.media.probe(section_path).await.ok()?;
-        let needed_end_rel = target_end - sec_start;
-        if needed_end_rel > info.duration_sec + 0.5 {
-            return None;
+        if !times_unchanged {
+            let needed_end_rel = target_end - sec_start;
+            if needed_end_rel > info.duration_sec + 0.5 {
+                return None;
+            }
         }
         Some((info, sec_start))
     }
@@ -1051,71 +1218,19 @@ impl CoreService {
         section_start: f64,
         section_end: f64,
     ) -> Result<(PathBuf, MediaInfo)> {
-        let expected_dur = (section_end - section_start).max(0.1);
         let work_dir = self.work_dir_for_id(recording.id);
-        tokio::fs::create_dir_all(&work_dir).await?;
-
-        for attempt in 0..=1 {
-            let nonce = self.recut_nonce.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = work_dir.join(format!("section_{clip_id}_{nonce}.tmp.mp4"));
-
-            self.kick
-                .download_section(
-                    &recording.channel,
-                    &recording.kick_id,
-                    section_start,
-                    section_end,
-                    &tmp_path,
-                )
-                .await?;
-
-            if !tmp_path.exists() {
-                if attempt == 0 {
-                    warn!(clip_id, "Bölüm dosyası oluşmadı, tekrar indiriliyor");
-                    continue;
-                }
-                return Err(CoreError::Internal(
-                    "İndirilen 1080p klip bölümü bulunamadı.".to_string(),
-                ));
-            }
-
-            let info = match self.media.probe(&tmp_path).await {
-                Ok(info) => info,
-                Err(err) => {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    if attempt == 0 {
-                        warn!(clip_id, error = %err, "Bölüm okunamadı, tekrar indiriliyor");
-                        continue;
-                    }
-                    return Err(err);
-                }
-            };
-
-            let diff = (info.duration_sec - expected_dur).abs();
-            if diff <= SECTION_DURATION_TOLERANCE_SEC {
-                return Ok((tmp_path, info));
-            }
-
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            if attempt == 0 {
-                warn!(
-                    clip_id,
-                    expected_dur,
-                    actual_dur = info.duration_sec,
-                    "İndirilen bölüm süresi beklenenden farklı, bir kez daha indiriliyor"
-                );
-                continue;
-            }
-
-            return Err(CoreError::Internal(format!(
-                "İndirilen 1080p bölümün süresi uyuşmuyor (beklenen: {expected_dur:.1} sn, gelen: {:.1} sn).",
-                info.duration_sec
-            )));
-        }
-
-        Err(CoreError::Internal(
-            "1080p klip bölümü indirilemedi.".to_string(),
-        ))
+        fetch_and_verify_section_inner(
+            &*self.kick,
+            &self.media,
+            &work_dir,
+            &self.recut_nonce,
+            &recording.channel,
+            &recording.kick_id,
+            clip_id,
+            section_start,
+            section_end,
+        )
+        .await
     }
 
     async fn cleanup_work_dir(&self, recording_id: i64) {
@@ -1193,6 +1308,127 @@ impl CoreService {
             .join("sections")
             .join(format!("{clip_id}.mp4"))
     }
+}
+
+struct PrefetchedSection {
+    sec_start: f64,
+    sec_end: f64,
+    result: Result<(PathBuf, MediaInfo)>,
+}
+
+struct PendingPrefetch {
+    clip_id: i64,
+    handle: Option<tokio::task::JoinHandle<PrefetchedSection>>,
+}
+
+impl PendingPrefetch {
+    async fn await_result(mut self) -> Result<PrefetchedSection> {
+        let handle = self
+            .handle
+            .take()
+            .ok_or_else(|| CoreError::Internal("Ön indirme görevi bulunamadı.".to_string()))?;
+        handle.await.map_err(|e| {
+            CoreError::Internal(format!(
+                "Ön indirme görevi beklenmedik şekilde sonlandı: {e}"
+            ))
+        })
+    }
+
+    async fn abort_and_wait(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for PendingPrefetch {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn cleanup_prefetched_temp(prefetched: Option<PrefetchedSection>) {
+    if let Some(PrefetchedSection {
+        result: Ok((tmp_path, _)),
+        ..
+    }) = prefetched
+    {
+        let _ = remove_file_if_exists(&tmp_path).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_and_verify_section_inner(
+    kick: &dyn KickClient,
+    media: &FfmpegMedia,
+    work_dir: &Path,
+    recut_nonce: &AtomicU64,
+    channel: &str,
+    kick_id: &str,
+    clip_id: i64,
+    section_start: f64,
+    section_end: f64,
+) -> Result<(PathBuf, MediaInfo)> {
+    let expected_dur = (section_end - section_start).max(0.1);
+    tokio::fs::create_dir_all(work_dir).await?;
+
+    for attempt in 0..=1 {
+        let nonce = recut_nonce.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = work_dir.join(format!("section_{clip_id}_{nonce}.tmp.mp4"));
+
+        kick.download_section(channel, kick_id, section_start, section_end, &tmp_path)
+            .await?;
+
+        if !tmp_path.exists() {
+            if attempt == 0 {
+                warn!(clip_id, "Bölüm dosyası oluşmadı, tekrar indiriliyor");
+                continue;
+            }
+            return Err(CoreError::Internal(
+                "İndirilen 1080p klip bölümü bulunamadı.".to_string(),
+            ));
+        }
+
+        let info = match media.probe(&tmp_path).await {
+            Ok(info) => info,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                if attempt == 0 {
+                    warn!(clip_id, error = %err, "Bölüm okunamadı, tekrar indiriliyor");
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+
+        let diff = (info.duration_sec - expected_dur).abs();
+        if diff <= SECTION_DURATION_TOLERANCE_SEC {
+            return Ok((tmp_path, info));
+        }
+
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        if attempt == 0 {
+            warn!(
+                clip_id,
+                expected_dur,
+                actual_dur = info.duration_sec,
+                "İndirilen bölüm süresi beklenenden farklı, bir kez daha indiriliyor"
+            );
+            continue;
+        }
+
+        return Err(CoreError::Internal(format!(
+            "İndirilen 1080p bölümün süresi uyuşmuyor (beklenen: {expected_dur:.1} sn, gelen: {:.1} sn).",
+            info.duration_sec
+        )));
+    }
+
+    Err(CoreError::Internal(
+        "1080p klip bölümü indirilemedi.".to_string(),
+    ))
 }
 
 fn compute_padded_section_range(

@@ -81,9 +81,17 @@ impl PipelineStep {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub const DEFAULT_FOCUS_X: f64 = 0.5;
+
+fn default_focus_x() -> f64 {
+    DEFAULT_FOCUS_X
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipLayout {
+    #[default]
+    Larkcia,
     Blur,
     Split,
 }
@@ -91,6 +99,7 @@ pub enum ClipLayout {
 impl ClipLayout {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Larkcia => "larkcia",
             Self::Blur => "blur",
             Self::Split => "split",
         }
@@ -98,10 +107,11 @@ impl ClipLayout {
 
     pub fn parse(value: &str) -> Result<Self> {
         match value {
+            "larkcia" => Ok(Self::Larkcia),
             "blur" => Ok(Self::Blur),
             "split" => Ok(Self::Split),
             other => Err(CoreError::Validation(format!(
-                "Geçersiz klip düzeni: {other}. 'blur' veya 'split' olmalıdır."
+                "Geçersiz klip düzeni: {other}. 'larkcia', 'blur' veya 'split' olmalıdır."
             ))),
         }
     }
@@ -142,6 +152,7 @@ pub struct Clip {
     pub reason: String,
     pub score: i32,
     pub layout: ClipLayout,
+    pub focus_x: f64,
     pub cut_done: bool,
     pub section_start_sec: Option<f64>,
     pub section_end_sec: Option<f64>,
@@ -154,6 +165,8 @@ pub struct ClipEdit {
     pub start_sec: f64,
     pub end_sec: f64,
     pub layout: ClipLayout,
+    #[serde(default = "default_focus_x")]
+    pub focus_x: f64,
     pub title: Option<String>,
 }
 
@@ -164,6 +177,8 @@ pub struct ClipCandidate {
     pub title: String,
     pub reason: String,
     pub score: i32,
+    #[serde(default = "default_focus_x")]
+    pub focus_x: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

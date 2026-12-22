@@ -775,7 +775,7 @@ async fn end_to_end_fake_gemini_lavfi_ffprobe_and_recut() {
     assert_eq!(clip.title, "Sohbette Kahkaha Tufanı");
     assert_eq!(clip.score, 92);
     assert!(clip.cut_done);
-    assert_eq!(clip.layout, ClipLayout::Blur);
+    assert_eq!(clip.layout, ClipLayout::Larkcia);
 
     let clip_path = core.clip_file_path(clip.id).unwrap();
     assert!(clip_path.exists());
@@ -804,6 +804,7 @@ async fn end_to_end_fake_gemini_lavfi_ffprobe_and_recut() {
                 start_sec: 1.0,
                 end_sec: 99.0,
                 layout: ClipLayout::Split,
+                focus_x: 0.5,
                 title: None,
             },
         )
@@ -818,6 +819,7 @@ async fn end_to_end_fake_gemini_lavfi_ffprobe_and_recut() {
                 start_sec: 2.0,
                 end_sec: 18.0,
                 layout: ClipLayout::Split,
+                focus_x: 0.5,
                 title: Some("Yeniden Kesilmiş Başlık".to_string()),
             },
         )
@@ -1126,6 +1128,7 @@ async fn resume_after_restart_for_downloading_analyzing_and_cutting() {
                             title: "Klip 1".to_string(),
                             reason: "İlk".to_string(),
                             score: 90,
+                            focus_x: 0.5,
                         },
                         ClipCandidate {
                             start_sec: 4.0,
@@ -1133,9 +1136,10 @@ async fn resume_after_restart_for_downloading_analyzing_and_cutting() {
                             title: "Klip 2".to_string(),
                             reason: "İkinci".to_string(),
                             score: 80,
+                            focus_x: 0.5,
                         },
                     ],
-                    ClipLayout::Blur,
+                    ClipLayout::Larkcia,
                 )
                 .unwrap();
 
@@ -1191,7 +1195,11 @@ async fn silent_video_cut_and_error_cases() {
     let info = media.probe(&silent_src).await.unwrap();
     assert!(!info.has_audio);
 
-    for (name, layout) in [("blur", ClipLayout::Blur), ("split", ClipLayout::Split)] {
+    for (name, layout) in [
+        ("larkcia", ClipLayout::Larkcia),
+        ("blur", ClipLayout::Blur),
+        ("split", ClipLayout::Split),
+    ] {
         let tmp = dir.path().join(format!("{name}.tmp.mp4"));
         let out = dir.path().join(format!("{name}.mp4"));
         media
@@ -1204,6 +1212,8 @@ async fn silent_video_cut_and_error_cases() {
                 4.5,
                 layout,
                 CameraRect::default(),
+                0.5,
+                "sessiz test",
             )
             .await
             .expect("silent cut");

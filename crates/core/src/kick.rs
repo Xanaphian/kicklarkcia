@@ -288,7 +288,7 @@ pub fn classify_download_error(status_code: Option<i32>, stderr: &str) -> CoreEr
     if lower.contains("http error 404")
         || lower.contains("http error 410")
         || lower.contains("404: not found")
-        || lower.contains("not found")
+        || lower.contains("410: gone")
         || lower.contains("video unavailable")
         || lower.contains("no longer available")
         || lower.contains("has been removed")
@@ -402,12 +402,29 @@ mod tests {
         let err = classify_download_error(Some(1), "ERROR: Video is for subscribers only");
         assert!(matches!(err, CoreError::SubscriberOnly));
 
-        let unavail = classify_download_error(
-            Some(1),
+        for msg in [
             "ERROR: [kick:vod] Unable to download webpage: HTTP Error 404: Not Found",
+            "ERROR: HTTP Error 410: Gone",
+            "ERROR: Video unavailable",
+            "ERROR: This recording is no longer available",
+            "ERROR: This video has been removed by the uploader",
+            "ERROR: This recording has been deleted",
+        ] {
+            let unavail = classify_download_error(Some(1), msg);
+            assert!(
+                matches!(unavail, CoreError::RecordingUnavailable),
+                "expected RecordingUnavailable for: {msg}"
+            );
+            assert!(unavail.to_string().contains("Kick"));
+        }
+
+        // Tool/path errors containing bare "not found" must NOT be classified as RecordingUnavailable
+        let ffmpeg_missing = classify_download_error(Some(1), "ERROR: ffmpeg not found");
+        assert!(
+            !matches!(ffmpeg_missing, CoreError::RecordingUnavailable),
+            "ffmpeg not found must not be RecordingUnavailable"
         );
-        assert!(matches!(unavail, CoreError::RecordingUnavailable));
-        assert!(unavail.to_string().contains("Kick"));
+        assert!(matches!(ffmpeg_missing, CoreError::ExternalCommand { .. }));
     }
 
     #[test]

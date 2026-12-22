@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -317,6 +318,12 @@ struct FakeKickState {
     block_list_notify: Option<Arc<Notify>>,
     list_started_notify: Option<Arc<Notify>>,
     section_pause_first: Option<(Arc<Notify>, Arc<Notify>)>, // (entered, release)
+    // Prefetch telemetry
+    active_section_downloads: Arc<AtomicUsize>,
+    max_concurrent_section_downloads: Arc<AtomicUsize>,
+    section_delay: Duration,
+    check_clip_path_on_second_section: Option<PathBuf>,
+    second_section_started_while_first_clip_unwritten: bool,
 }
 
 #[derive(Clone, Default)]
@@ -414,20 +421,46 @@ impl KickClient for FakeKickClient {
         end_sec: f64,
         dest_tmp_path: &Path,
     ) -> Result<()> {
-        let (src, behavior, pause_hook) = {
+        let (src, behavior, pause_hook, active_counter, max_counter, delay) = {
             let mut st = self.state.lock().unwrap();
             st.section_calls.push((start_sec, end_sec));
+            let call_num = st.section_calls.len();
+            if call_num == 2 {
+                if let Some(ref clip1_path) = st.check_clip_path_on_second_section {
+                    st.second_section_started_while_first_clip_unwritten = !clip1_path.exists();
+                }
+            }
             let beh = st
                 .section_behaviors
                 .pop_front()
                 .unwrap_or(SectionBehavior::Normal);
             let hook = st.section_pause_first.take();
-            (st.source_video.clone(), beh, hook)
+            (
+                st.source_video.clone(),
+                beh,
+                hook,
+                st.active_section_downloads.clone(),
+                st.max_concurrent_section_downloads.clone(),
+                st.section_delay,
+            )
         };
+
+        struct ConcurrencyGuard(Arc<AtomicUsize>);
+        impl Drop for ConcurrencyGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let now_active = active_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let _guard = ConcurrencyGuard(active_counter);
+        max_counter.fetch_max(now_active, Ordering::SeqCst);
 
         if let Some((entered, release)) = pause_hook {
             entered.notify_one();
             release.notified().await;
+        }
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
 
         if let Some(parent) = dest_tmp_path.parent() {
@@ -544,9 +577,10 @@ async fn e2e_agy_success_with_offsets_and_section_cutting() {
                 {
                     "start": "00:02",
                     "end": "00:10",
-                    "title": "İkinci Parça Komik An",
+                    "title": "siyah giyme işi",
                     "reason": "Sohbete güçlü tepki",
-                    "score": 94
+                    "score": 94,
+                    "focus_x": 0.65
                 }
             ]
         })),
@@ -625,6 +659,8 @@ async fn e2e_agy_success_with_offsets_and_section_cutting() {
     let clip = &clips[0];
     assert!((clip.start_sec - 14.0).abs() < 0.01);
     assert!((clip.end_sec - 22.0).abs() < 0.01);
+    assert_eq!(clip.layout, ClipLayout::Larkcia);
+    assert!((clip.focus_x - 0.65).abs() < 0.01);
     assert!(clip.cut_done);
 
     // Verify 1080p section was downloaded with 5s padding clamped to [0, 24] -> [9.0, 24.0]
@@ -1047,8 +1083,9 @@ async fn section_reuse_refetch_sanity_check_and_delete_cleanup() {
                 title: "Bölüm Klibi".to_string(),
                 reason: "Test".to_string(),
                 score: 90,
+                focus_x: 0.5,
             }],
-            ClipLayout::Blur,
+            ClipLayout::Larkcia,
         )
         .unwrap();
     let clip_id = clips[0].id;
@@ -1063,7 +1100,29 @@ async fn section_reuse_refetch_sanity_check_and_delete_cleanup() {
     let section_path = core.section_file_path(clip_id).unwrap();
     assert!(section_path.exists());
 
-    // Recut WITHIN stored section [5, 25] -> REUSES section (still 2 calls!)
+    // Recut editing ONLY title, focus_x, or layout (times unchanged) -> REUSES section (still 2 calls!)
+    let recut_meta = core
+        .edit_and_recut_clip(
+            clip_id,
+            ClipEdit {
+                start_sec: 10.0,
+                end_sec: 20.0,
+                layout: ClipLayout::Larkcia,
+                focus_x: 0.25,
+                title: Some("ruhum 50 kanka".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(recut_meta.title, "ruhum 50 kanka");
+    assert!((recut_meta.focus_x - 0.25).abs() < 1e-6);
+    assert_eq!(
+        kick.section_calls().len(),
+        2,
+        "editing only title/focus must reuse stored section"
+    );
+
+    // Recut WITHIN stored section [5, 25] changing layout -> REUSES section (still 2 calls!)
     let recut_reused = core
         .edit_and_recut_clip(
             clip_id,
@@ -1071,6 +1130,7 @@ async fn section_reuse_refetch_sanity_check_and_delete_cleanup() {
                 start_sec: 8.0,
                 end_sec: 22.0,
                 layout: ClipLayout::Split,
+                focus_x: 0.25,
                 title: Some("Yeniden Kullanılan Bölüm".to_string()),
             },
         )
@@ -1087,6 +1147,7 @@ async fn section_reuse_refetch_sanity_check_and_delete_cleanup() {
                 start_sec: 1.0,
                 end_sec: 24.0,
                 layout: ClipLayout::Blur,
+                focus_x: 0.5,
                 title: None,
             },
         )
@@ -1109,6 +1170,7 @@ async fn section_reuse_refetch_sanity_check_and_delete_cleanup() {
                 start_sec: 20.0,
                 end_sec: 30.0,
                 layout: ClipLayout::Blur,
+                focus_x: 0.5,
                 title: None,
             },
         )
@@ -1329,6 +1391,7 @@ async fn review_fix_2_step_cut_respects_concurrent_delete_and_edit() {
                     title: "Klip 1".to_string(),
                     reason: "r1".to_string(),
                     score: 90,
+                    focus_x: 0.5,
                 },
                 ClipCandidate {
                     start_sec: 7.0,
@@ -1336,6 +1399,7 @@ async fn review_fix_2_step_cut_respects_concurrent_delete_and_edit() {
                     title: "Klip 2 (silinecek)".to_string(),
                     reason: "r2".to_string(),
                     score: 85,
+                    focus_x: 0.5,
                 },
                 ClipCandidate {
                     start_sec: 13.0,
@@ -1343,9 +1407,10 @@ async fn review_fix_2_step_cut_respects_concurrent_delete_and_edit() {
                     title: "Klip 3 (düzenlenecek)".to_string(),
                     reason: "r3".to_string(),
                     score: 80,
+                    focus_x: 0.5,
                 },
             ],
-            ClipLayout::Blur,
+            ClipLayout::Larkcia,
         )
         .unwrap();
     let clip1_id = clips[0].id;
@@ -1374,6 +1439,7 @@ async fn review_fix_2_step_cut_respects_concurrent_delete_and_edit() {
                     start_sec: 14.0,
                     end_sec: 19.0,
                     layout: ClipLayout::Split,
+                    focus_x: 0.35,
                     title: Some("Düzenlenmiş Klip 3".to_string()),
                 },
             )
@@ -1464,6 +1530,7 @@ async fn review_fix_3_missing_source_falls_back_to_download_and_keeps_chunks() {
             title: "Korunan Parça 0 Klibi".to_string(),
             reason: "Parça 0'dan geldi".to_string(),
             score: 88,
+            focus_x: 0.5,
         }],
     )
     .unwrap();
@@ -1573,4 +1640,368 @@ async fn review_fix_4_worker_and_scanner_cancel_promptly_on_shutdown() {
     let after = core.get_recording(rec.id).unwrap().unwrap();
     assert_eq!(after.status, RecordingStatus::Downloading);
     assert_eq!(after.error_message, None);
+}
+
+// =========================================================================
+// TEST 5: End-to-end ffmpeg cut in `larkcia` layout verified with ffprobe
+// (1080x1920) AND actual pixel inspection (black top/bottom bars, white title
+// above y=330, video content in y=336..1646, and empty title without overlay).
+// =========================================================================
+#[tokio::test]
+async fn larkcia_e2e_cut_ffprobe_and_black_top_bottom_rows() {
+    let dir = TempDir::new().unwrap();
+    let src_video = dir.path().join("bright_720p.mp4");
+
+    // Generate a bright teal 1280x720 video with audio so black top/bottom bars are unmistakable
+    let gen_args: Vec<OsString> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-f".into(),
+        "lavfi".into(),
+        "-i".into(),
+        "color=c=0x22aaee:s=1280x720:r=25:d=4".into(),
+        "-f".into(),
+        "lavfi".into(),
+        "-i".into(),
+        "sine=frequency=440:duration=4".into(),
+        "-c:v".into(),
+        "libx264".into(),
+        "-preset".into(),
+        "ultrafast".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-shortest".into(),
+        src_video.as_os_str().to_os_string(),
+    ];
+    let gen_out = run_command_capture(Path::new("ffmpeg"), &gen_args, DEFAULT_STDERR_TAIL_BYTES)
+        .await
+        .expect("spawn ffmpeg");
+    assert!(gen_out.success, "gen video failed: {}", gen_out.stderr_tail);
+
+    let media = FfmpegMedia::new(&ToolPaths::default());
+    let info = media.probe(&src_video).await.unwrap();
+
+    // Cut with Turkish + punctuation + emoji title
+    let tmp_out = dir.path().join("larkcia.tmp.mp4");
+    let final_out = dir.path().join("larkcia.mp4");
+    media
+        .cut_clip(
+            &src_video,
+            &info,
+            &tmp_out,
+            &final_out,
+            0.5,
+            3.0,
+            ClipLayout::Larkcia,
+            kicklarkcia_core::CameraRect::default(),
+            0.4,
+            r#""siyah" giyme işi: %100 \ 😂"#,
+        )
+        .await
+        .expect("larkcia cut");
+
+    let probed = media.probe(&final_out).await.unwrap();
+    assert_eq!(probed.width, 1080);
+    assert_eq!(probed.height, 1920);
+    assert_eq!(probed.video_codec.as_deref(), Some("h264"));
+    assert_eq!(probed.pix_fmt.as_deref(), Some("yuv420p"));
+    assert_eq!(probed.audio_codec.as_deref(), Some("aac"));
+    assert!((probed.duration_sec - 2.5).abs() < 0.5);
+
+    // Extract 1 frame as RGB PNG and inspect top, title, video, and bottom bands
+    let frame_png = dir.path().join("frame.png");
+    let frame_args: Vec<OsString> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-ss".into(),
+        "0.5".into(),
+        "-i".into(),
+        final_out.as_os_str().to_os_string(),
+        "-frames:v".into(),
+        "1".into(),
+        frame_png.as_os_str().to_os_string(),
+    ];
+    let frame_out =
+        run_command_capture(Path::new("ffmpeg"), &frame_args, DEFAULT_STDERR_TAIL_BYTES)
+            .await
+            .expect("extract frame");
+    assert!(
+        frame_out.success,
+        "extract frame failed: {}",
+        frame_out.stderr_tail
+    );
+
+    let file = std::fs::File::open(&frame_png).unwrap();
+    let decoder = png::Decoder::new(file);
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let f_info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((f_info.width, f_info.height), (1080, 1920));
+    let bpp = match f_info.color_type {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        other => panic!("unexpected color type: {other:?}"),
+    };
+    let pixel_rgb = |x: u32, y: u32| -> (u8, u8, u8) {
+        let idx = ((y * f_info.width + x) as usize) * bpp;
+        (pixels[idx], pixels[idx + 1], pixels[idx + 2])
+    };
+
+    // Top black rows (above title, y = 0..80)
+    for y in (0..80).step_by(10) {
+        for x in (0..1080).step_by(20) {
+            let (r, g, b) = pixel_rgb(x, y);
+            assert!(
+                r <= 16 && g <= 16 && b <= 16,
+                "expected black top row at ({x},{y}), got ({r},{g},{b})"
+            );
+        }
+    }
+
+    // Gap below title and above video (y = 332): must be black (nothing touched y >= 330)
+    for x in (0..1080).step_by(10) {
+        let (r, g, b) = pixel_rgb(x, 332);
+        assert!(
+            r <= 16 && g <= 16 && b <= 16,
+            "expected black gap at ({x},332), got ({r},{g},{b})"
+        );
+    }
+
+    // Title area (y = 220..325): must have bright white title text pixels
+    let mut bright_title_pixels = 0usize;
+    for y in 220..325 {
+        for x in 40..1040 {
+            let (r, g, b) = pixel_rgb(x, y);
+            if r >= 200 && g >= 200 && b >= 200 {
+                bright_title_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        bright_title_pixels > 500,
+        "expected visible white title text in top bar, found {bright_title_pixels} bright pixels"
+    );
+
+    // Middle video region (y = 500..1500): must be non-black teal video
+    let (vr, vg, vb) = pixel_rgb(540, 1000);
+    assert!(
+        vb > 150 && vg > 100 && vr < 100,
+        "expected teal video at center, got ({vr},{vg},{vb})"
+    );
+
+    // Bottom black rows (y = 1660..1920)
+    for y in (1660..1920).step_by(10) {
+        for x in (0..1080).step_by(20) {
+            let (r, g, b) = pixel_rgb(x, y);
+            assert!(
+                r <= 16 && g <= 16 && b <= 16,
+                "expected black bottom row at ({x},{y}), got ({r},{g},{b})"
+            );
+        }
+    }
+
+    // Empty title in `larkcia` layout: succeeds without overlay input
+    let empty_tmp = dir.path().join("larkcia_empty.tmp.mp4");
+    let empty_out = dir.path().join("larkcia_empty.mp4");
+    media
+        .cut_clip(
+            &src_video,
+            &info,
+            &empty_tmp,
+            &empty_out,
+            0.5,
+            2.5,
+            ClipLayout::Larkcia,
+            kicklarkcia_core::CameraRect::default(),
+            0.5,
+            "",
+        )
+        .await
+        .expect("empty title larkcia cut");
+    let empty_probed = media.probe(&empty_out).await.unwrap();
+    assert_eq!((empty_probed.width, empty_probed.height), (1080, 1920));
+}
+
+// =========================================================================
+// TEST 6: step_cut prefetches next clip's section while current clip encodes,
+// maintains at most 1 download at a time, and reports a failed prefetch only
+// when that clip's turn comes (leaving earlier clips done).
+// =========================================================================
+#[tokio::test]
+async fn step_cut_prefetches_next_section_and_reports_failed_prefetch_on_its_turn() {
+    let dir = TempDir::new().unwrap();
+    let src_video = dir.path().join("vod_24s.mp4");
+    generate_lavfi_video(&src_video, 24, true).await;
+
+    // --- 6A: Prefetch overlaps download of clip 2 with encode of clip 1, max 1 download at a time ---
+    {
+        let data_dir = dir.path().join("prefetch_ok");
+        let kick = Arc::new(FakeKickClient::new(Some(src_video.clone())));
+        kick.push_list_ok(vec![make_entry(
+            "99999999-1111-4111-8111-111111111111",
+            "Prefetch Overlap Test",
+            Some(24.0),
+            false,
+            "public",
+        )]);
+
+        let core = CoreService::with_dependencies_and_agy_runner(
+            fast_agy_config(&data_dir),
+            kick.clone(),
+            plenty_disk(),
+            Arc::new(FakeAgyRunner::default()),
+        )
+        .unwrap();
+        core.scan_channel().await.unwrap();
+        let rec = core.list_recordings().unwrap().remove(0);
+
+        let db = Database::open(&data_dir.join("kicklarkcia.db")).unwrap();
+        db.mark_download_complete(rec.id, 24.0).unwrap();
+        let clips = db
+            .finish_analysis(
+                rec.id,
+                &[
+                    ClipCandidate {
+                        start_sec: 1.0,
+                        end_sec: 8.0,
+                        title: "siyah giyme işi".to_string(),
+                        reason: "r1".to_string(),
+                        score: 90,
+                        focus_x: 0.5,
+                    },
+                    ClipCandidate {
+                        start_sec: 9.0,
+                        end_sec: 16.0,
+                        title: "ruhum 50 kanka".to_string(),
+                        reason: "r2".to_string(),
+                        score: 88,
+                        focus_x: 0.4,
+                    },
+                    ClipCandidate {
+                        start_sec: 17.0,
+                        end_sec: 23.0,
+                        title: "makarnayı abartma işi".to_string(),
+                        reason: "r3".to_string(),
+                        score: 85,
+                        focus_x: 0.6,
+                    },
+                ],
+                ClipLayout::Larkcia,
+            )
+            .unwrap();
+
+        let clip1_path = core.clip_file_path(clips[0].id).unwrap();
+        {
+            let mut st = kick.state.lock().unwrap();
+            st.section_delay = Duration::from_millis(60);
+            st.check_clip_path_on_second_section = Some(clip1_path);
+        }
+
+        let done = core.process_next_job().await.unwrap().unwrap();
+        assert_eq!(done.status, RecordingStatus::Done);
+        assert_eq!(kick.section_calls().len(), 3);
+
+        let (max_conc, overlapped) = {
+            let st = kick.state.lock().unwrap();
+            (
+                st.max_concurrent_section_downloads.load(Ordering::SeqCst),
+                st.second_section_started_while_first_clip_unwritten,
+            )
+        };
+        assert_eq!(
+            max_conc, 1,
+            "at most one section download may run at a time"
+        );
+        assert!(
+            overlapped,
+            "clip 2's section download should start while clip 1 is still being encoded"
+        );
+        for clip in &clips {
+            assert!(core.clip_file_path(clip.id).unwrap().exists());
+            assert!(core.section_file_path(clip.id).unwrap().exists());
+        }
+    }
+
+    // --- 6B: Failed prefetch for clip 2 does not fail clip 1; reported when clip 2's turn comes ---
+    {
+        let data_dir = dir.path().join("prefetch_fail");
+        let kick = Arc::new(FakeKickClient::new(Some(src_video)));
+        kick.push_list_ok(vec![make_entry(
+            "99999999-2222-4222-8222-222222222222",
+            "Prefetch Fail Test",
+            Some(24.0),
+            false,
+            "public",
+        )]);
+        kick.push_section_behavior(SectionBehavior::Normal); // clip 1 succeeds
+        kick.push_section_behavior(SectionBehavior::FailUnavailable); // clip 2 prefetch fails
+
+        let core = CoreService::with_dependencies_and_agy_runner(
+            fast_agy_config(&data_dir),
+            kick.clone(),
+            plenty_disk(),
+            Arc::new(FakeAgyRunner::default()),
+        )
+        .unwrap();
+        core.scan_channel().await.unwrap();
+        let rec = core.list_recordings().unwrap().remove(0);
+
+        let db = Database::open(&data_dir.join("kicklarkcia.db")).unwrap();
+        db.mark_download_complete(rec.id, 24.0).unwrap();
+        let clips = db
+            .finish_analysis(
+                rec.id,
+                &[
+                    ClipCandidate {
+                        start_sec: 1.0,
+                        end_sec: 7.0,
+                        title: "siyah giyme işi".to_string(),
+                        reason: "r1".to_string(),
+                        score: 90,
+                        focus_x: 0.5,
+                    },
+                    ClipCandidate {
+                        start_sec: 9.0,
+                        end_sec: 15.0,
+                        title: "ruhum 50 kanka".to_string(),
+                        reason: "r2".to_string(),
+                        score: 85,
+                        focus_x: 0.5,
+                    },
+                ],
+                ClipLayout::Larkcia,
+            )
+            .unwrap();
+
+        let failed = core.process_next_job().await.unwrap().unwrap();
+        assert_eq!(failed.status, RecordingStatus::Failed);
+        assert_eq!(failed.resume_step, Some(PipelineStep::Cutting));
+        assert!(failed
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Kick"));
+
+        // Clip 1 completed cleanly before clip 2's prefetch error was reported!
+        let c1 = core.get_clip(clips[0].id).unwrap().unwrap();
+        let c2 = core.get_clip(clips[1].id).unwrap().unwrap();
+        assert!(c1.cut_done);
+        assert!(core.clip_file_path(c1.id).unwrap().exists());
+        assert!(!c2.cut_done);
+        assert!(!core.clip_file_path(c2.id).unwrap().exists());
+
+        // Retrying succeeds without redownloading clip 1!
+        kick.push_section_behavior(SectionBehavior::Normal);
+        core.retry_recording(rec.id).unwrap();
+        let done = core.process_next_job().await.unwrap().unwrap();
+        assert_eq!(done.status, RecordingStatus::Done);
+        assert_eq!(kick.section_calls().len(), 3);
+        assert!(core.get_clip(c2.id).unwrap().unwrap().cut_done);
+    }
 }

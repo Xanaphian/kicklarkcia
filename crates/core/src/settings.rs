@@ -120,7 +120,7 @@ impl Default for Settings {
             full_hd_download: false,
             min_clip_sec: DEFAULT_MIN_CLIP_SEC,
             max_clip_sec: DEFAULT_MAX_CLIP_SEC,
-            default_layout: ClipLayout::Blur,
+            default_layout: ClipLayout::Larkcia,
             camera_rect: CameraRect::default(),
         }
     }
@@ -252,6 +252,15 @@ pub fn validate_gemini_model(model: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_focus_x(focus_x: f64) -> Result<()> {
+    if !focus_x.is_finite() || !(0.0..=1.0).contains(&focus_x) {
+        return Err(CoreError::Validation(
+            "Kadraj (focus_x) 0 ile 1 arasında geçerli bir sayı olmalıdır.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_clip_times(start_sec: f64, end_sec: f64, video_duration_sec: f64) -> Result<()> {
     if !start_sec.is_finite() || !end_sec.is_finite() || !video_duration_sec.is_finite() {
         return Err(CoreError::Validation(
@@ -295,8 +304,20 @@ mod tests {
         let s = Settings::default();
         assert!(s.validate().is_ok());
         assert_eq!(s.analysis_backend, AnalysisBackend::Agy);
+        assert_eq!(s.default_layout, ClipLayout::Larkcia);
         assert!(s.agy_model.is_empty());
         assert!(!s.full_hd_download);
+    }
+
+    #[test]
+    fn focus_x_validation() {
+        assert!(validate_focus_x(0.0).is_ok());
+        assert!(validate_focus_x(0.5).is_ok());
+        assert!(validate_focus_x(1.0).is_ok());
+        assert!(validate_focus_x(-0.01).is_err());
+        assert!(validate_focus_x(1.01).is_err());
+        assert!(validate_focus_x(f64::NAN).is_err());
+        assert!(validate_focus_x(f64::INFINITY).is_err());
     }
 
     #[test]

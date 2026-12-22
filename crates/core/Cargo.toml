@@ -4,8 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+ab_glyph = { version = "0.2", features = ["variable-fonts"] }
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+png = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

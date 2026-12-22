@@ -8,7 +8,8 @@ use tracing::warn;
 use crate::error::{CoreError, Result};
 use crate::models::ClipLayout;
 use crate::process::{run_command_capture, ToolPaths, DEFAULT_STDERR_TAIL_BYTES};
-use crate::settings::CameraRect;
+use crate::settings::{validate_focus_x, CameraRect};
+use crate::title::write_title_png;
 
 pub const MAX_ANALYSIS_PART_BYTES: u64 = 14 * 1024 * 1024;
 
@@ -346,8 +347,11 @@ impl FfmpegMedia {
         end_sec: f64,
         layout: ClipLayout,
         camera_rect: CameraRect,
+        focus_x: f64,
+        title: &str,
     ) -> Result<()> {
         camera_rect.validate()?;
+        validate_focus_x(focus_x)?;
         if let Some(parent) = final_dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -355,8 +359,26 @@ impl FfmpegMedia {
             tokio::fs::create_dir_all(parent).await?;
         }
 
+        let title_png_path = if layout == ClipLayout::Larkcia {
+            let png_path = temp_sibling_png(tmp_dest);
+            if write_title_png(title, &png_path).await? {
+                Some(png_path)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let duration = (end_sec - start_sec).max(0.1);
-        let filter_complex = build_filter_complex(layout, info.width, info.height, camera_rect);
+        let filter_complex = build_filter_complex(
+            layout,
+            info.width,
+            info.height,
+            camera_rect,
+            focus_x,
+            title_png_path.is_some(),
+        );
 
         let mut args: Vec<OsString> = vec![
             "-y".into(),
@@ -367,13 +389,20 @@ impl FfmpegMedia {
             format!("{start_sec:.3}").into(),
             "-i".into(),
             source.as_os_str().to_os_string(),
-            "-t".into(),
-            format!("{duration:.3}").into(),
-            "-filter_complex".into(),
-            filter_complex.into(),
-            "-map".into(),
-            "[vout]".into(),
         ];
+
+        if let Some(ref png_path) = title_png_path {
+            args.extend([OsString::from("-i"), png_path.as_os_str().to_os_string()]);
+        }
+
+        args.extend([
+            OsString::from("-t"),
+            OsString::from(format!("{duration:.3}")),
+            OsString::from("-filter_complex"),
+            OsString::from(filter_complex),
+            OsString::from("-map"),
+            OsString::from("[vout]"),
+        ]);
 
         if info.has_audio {
             args.extend([
@@ -392,7 +421,7 @@ impl FfmpegMedia {
             OsString::from("-c:v"),
             OsString::from("libx264"),
             OsString::from("-preset"),
-            OsString::from("fast"),
+            OsString::from("veryfast"),
             OsString::from("-crf"),
             OsString::from("20"),
             OsString::from("-pix_fmt"),
@@ -404,7 +433,11 @@ impl FfmpegMedia {
             tmp_dest.as_os_str().to_os_string(),
         ]);
 
-        let out = run_command_capture(&self.ffmpeg_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+        let out = run_command_capture(&self.ffmpeg_path, &args, DEFAULT_STDERR_TAIL_BYTES).await;
+        if let Some(ref png_path) = title_png_path {
+            let _ = tokio::fs::remove_file(png_path).await;
+        }
+        let out = out?;
         if !out.success {
             let _ = tokio::fs::remove_file(tmp_dest).await;
             return Err(classify_ffmpeg_error(out.status_code, &out.stderr_tail));
@@ -415,16 +448,82 @@ impl FfmpegMedia {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LarkciaCrop {
+    pub width: u32,
+    pub height: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+fn round_even(value: f64) -> u32 {
+    ((value / 2.0).round().max(1.0) as u32) * 2
+}
+
+pub fn compute_larkcia_crop(src_width: u32, src_height: u32, focus_x: f64) -> LarkciaCrop {
+    let iw = src_width.max(2);
+    let ih = src_height.max(2);
+    let desired_w = round_even((f64::from(ih) * 1080.0) / 1310.0);
+
+    if iw >= desired_w {
+        let w = desired_w;
+        let h = ih;
+        let fx = if focus_x.is_finite() {
+            focus_x.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let max_x = iw - w;
+        let x = (fx * f64::from(iw) - f64::from(w) / 2.0)
+            .round()
+            .clamp(0.0, f64::from(max_x)) as u32;
+        LarkciaCrop {
+            width: w,
+            height: h,
+            x,
+            y: 0,
+        }
+    } else {
+        // Source narrower than W: crop height instead.
+        let w = if iw >= 2 { iw - (iw % 2) } else { iw };
+        let h = round_even((f64::from(w) * 1310.0) / 1080.0).clamp(2, ih);
+        let x = (iw - w) / 2;
+        let y = (ih - h) / 2;
+        LarkciaCrop {
+            width: w,
+            height: h,
+            x,
+            y,
+        }
+    }
+}
+
 pub fn build_filter_complex(
     layout: ClipLayout,
     src_width: u32,
     src_height: u32,
     camera_rect: CameraRect,
+    focus_x: f64,
+    has_title_overlay: bool,
 ) -> String {
     match layout {
+        ClipLayout::Larkcia => {
+            let crop = compute_larkcia_crop(src_width, src_height, focus_x);
+            if has_title_overlay {
+                format!(
+                    "[0:v]crop=w={}:h={}:x={}:y={},scale=1080:1310:flags=bicubic,pad=1080:1920:0:336:black[bg];[bg][1:v]overlay=0:0:format=auto,format=yuv420p[vout]",
+                    crop.width, crop.height, crop.x, crop.y
+                )
+            } else {
+                format!(
+                    "[0:v]crop=w={}:h={}:x={}:y={},scale=1080:1310:flags=bicubic,pad=1080:1920:0:336:black,format=yuv420p[vout]",
+                    crop.width, crop.height, crop.x, crop.y
+                )
+            }
+        }
         ClipLayout::Blur => {
             "[0:v]split=2[bg][fg];\
-             [bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[bg_blur];\
+             [bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=5:2,scale=1080:1920:flags=bilinear[bg_blur];\
              [fg]scale=1080:1920:force_original_aspect_ratio=decrease[fg_scaled];\
              [bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]"
                 .to_string()
@@ -457,6 +556,14 @@ fn temp_sibling_mp4(dest: &Path) -> PathBuf {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "output".to_string());
     dest.with_file_name(format!("{stem}.tmp.mp4"))
+}
+
+fn temp_sibling_png(dest: &Path) -> PathBuf {
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "title".to_string());
+    dest.with_file_name(format!("{stem}.title.png"))
 }
 
 fn classify_ffmpeg_error(status_code: Option<i32>, stderr: &str) -> CoreError {
@@ -563,16 +670,137 @@ mod tests {
                 w: 0.25,
                 h: 0.5,
             },
+            0.5,
+            false,
         );
         assert!(fc.contains("crop=480:540:1440:0"));
         assert!(fc.contains("vstack=inputs=2,format=yuv420p[vout]"));
     }
 
     #[test]
-    fn blur_filter_outputs_1080x1920_yuv420p() {
-        let fc = build_filter_complex(ClipLayout::Blur, 1280, 720, CameraRect::default());
-        assert!(fc.contains("1080:1920"));
+    fn blur_filter_blurs_at_270x480_and_scales_to_1080x1920() {
+        let fc = build_filter_complex(
+            ClipLayout::Blur,
+            1280,
+            720,
+            CameraRect::default(),
+            0.5,
+            false,
+        );
+        assert!(fc.contains("scale=270:480"));
+        assert!(fc.contains("crop=270:480"));
         assert!(fc.contains("boxblur="));
+        assert!(fc.contains("scale=1080:1920"));
         assert!(fc.contains("format=yuv420p[vout]"));
+    }
+
+    #[test]
+    fn larkcia_graph_values_for_1080p_720p_narrow_and_focus_clamping() {
+        // 1080p centered (focus_x = 0.5): W = 890, H = 1080, X = 515
+        let fc_1080 = build_filter_complex(
+            ClipLayout::Larkcia,
+            1920,
+            1080,
+            CameraRect::default(),
+            0.5,
+            true,
+        );
+        assert_eq!(
+            fc_1080,
+            "[0:v]crop=w=890:h=1080:x=515:y=0,scale=1080:1310:flags=bicubic,pad=1080:1920:0:336:black[bg];[bg][1:v]overlay=0:0:format=auto,format=yuv420p[vout]"
+        );
+
+        // 720p centered (focus_x = 0.5): W = 594, H = 720, X = 343
+        let fc_720 = build_filter_complex(
+            ClipLayout::Larkcia,
+            1280,
+            720,
+            CameraRect::default(),
+            0.5,
+            true,
+        );
+        assert_eq!(
+            fc_720,
+            "[0:v]crop=w=594:h=720:x=343:y=0,scale=1080:1310:flags=bicubic,pad=1080:1920:0:336:black[bg];[bg][1:v]overlay=0:0:format=auto,format=yuv420p[vout]"
+        );
+
+        // Empty title -> no overlay input
+        let fc_no_title = build_filter_complex(
+            ClipLayout::Larkcia,
+            1920,
+            1080,
+            CameraRect::default(),
+            0.5,
+            false,
+        );
+        assert!(!fc_no_title.contains("[1:v]"));
+        assert!(!fc_no_title.contains("overlay"));
+        assert_eq!(
+            fc_no_title,
+            "[0:v]crop=w=890:h=1080:x=515:y=0,scale=1080:1310:flags=bicubic,pad=1080:1920:0:336:black,format=yuv420p[vout]"
+        );
+
+        // Focus clamping at left/right extremes (and out-of-range inputs)
+        assert_eq!(
+            compute_larkcia_crop(1920, 1080, 0.0),
+            LarkciaCrop {
+                width: 890,
+                height: 1080,
+                x: 0,
+                y: 0
+            }
+        );
+        assert_eq!(
+            compute_larkcia_crop(1920, 1080, -0.5),
+            LarkciaCrop {
+                width: 890,
+                height: 1080,
+                x: 0,
+                y: 0
+            }
+        );
+        assert_eq!(
+            compute_larkcia_crop(1920, 1080, 1.0),
+            LarkciaCrop {
+                width: 890,
+                height: 1080,
+                x: 1030,
+                y: 0
+            }
+        );
+        assert_eq!(
+            compute_larkcia_crop(1920, 1080, 1.5),
+            LarkciaCrop {
+                width: 890,
+                height: 1080,
+                x: 1030,
+                y: 0
+            }
+        );
+        assert_eq!(
+            compute_larkcia_crop(1280, 720, 0.0),
+            LarkciaCrop {
+                width: 594,
+                height: 720,
+                x: 0,
+                y: 0
+            }
+        );
+        assert_eq!(
+            compute_larkcia_crop(1280, 720, 1.0),
+            LarkciaCrop {
+                width: 594,
+                height: 720,
+                x: 686,
+                y: 0
+            }
+        );
+
+        // Narrow source (600x1080 < W=890): crops height instead
+        let narrow = compute_larkcia_crop(600, 1080, 0.25);
+        assert_eq!(narrow.width, 600);
+        assert_eq!(narrow.height, 728);
+        assert_eq!(narrow.x, 0);
+        assert_eq!(narrow.y, 176);
     }
 }

@@ -2,7 +2,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::error::{CoreError, Result};
-use crate::models::ClipCandidate;
+use crate::models::{ClipCandidate, DEFAULT_FOCUS_X};
 
 pub const DEFAULT_CHUNK_DURATION_SEC: f64 = 20.0 * 60.0;
 pub const DEFAULT_CHUNK_OVERLAP_SEC: f64 = 60.0;
@@ -110,12 +110,14 @@ pub fn build_turkish_analysis_prompt(
          Öncelikler:\n\
          - Komik anlar, beklenmedik tepkiler, kahkahalar ve espriler\n\
          - İzleyicilerle (sohbet/chat) eğlenceli etkileşimler ve diyaloglar\n\
-         - Tek başına izlendiğinde bağlamı anlaşılan, vurucu başlangıcı ve bitişi olan kesitler\n\
+         - Mümkün olduğunca 15-45 saniyelik klipleri tercih et; klip tam ilk cümleyle başlasın ve esprinin/tepkinin vurucu noktasında (punchline) bitsin\n\
          Kurallar:\n\
          - Her klip {min_clip_sec} ile {max_clip_sec} saniye arasında olmalıdır.\n\
          - `start` ve `end` değerleri BU VİDEO BÖLÜMÜNÜN BAŞINA GÖRE `MM:SS` biçiminde olmalıdır (00:00 ile {max_mm_ss} arasında, start < end).\n\
-         - `title` (kısa, dikkat çekici başlık) ve `reason` (neden seçildiğinin kısa açıklaması) mutlaka Türkçe olmalıdır.\n\
-         - `score` 0 ile 100 arasında bir tam sayıdır (100 en güçlü klip).\n\
+         - `title`: 2-5 kelimelik, tamamı küçük harfli, kuru ve komik Türkçe başlık yaz (örnekler: \"siyah giyme işi\", \"ruhum 50 kanka\", \"gerçeklerin yüzümüze vuruş şekli\", \"her şeye bir şey bulma işi\", \"makarnayı abartma işi\"). Clickbait, abartılı ünlem, BÜYÜK HARF ve emoji KULLANMA.\n\
+         - `reason`: neden seçildiğinin kısa Türkçe açıklaması.\n\
+         - `focus_x`: 0.0 ile 1.0 arasında ondalıklı sayı — klipte yayıncının yüzünün yatay merkez konumu (0.0 en sol, 0.5 tam orta, 1.0 en sağ; yüz görünmüyorsa 0.5).\n\
+         - `score`: 0 ile 100 arasında bir tam sayıdır (100 en güçlü klip).\n\
          - Kayda değer bir an yoksa boş liste döndür: {{\"clips\": []}}."
     )
 }
@@ -225,12 +227,22 @@ fn parse_single_candidate(
         return None;
     }
 
+    let focus_x = match obj.get("focus_x") {
+        Some(v) => v
+            .as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| f.clamp(0.0, 1.0))
+            .unwrap_or(DEFAULT_FOCUS_X),
+        None => DEFAULT_FOCUS_X,
+    };
+
     Some(ClipCandidate {
         start_sec: abs_start,
         end_sec: abs_end,
         title: title.to_string(),
         reason: reason.to_string(),
         score: score_i64 as i32,
+        focus_x,
     })
 }
 
@@ -317,7 +329,8 @@ mod tests {
         };
         let raw = r#"{
             "clips": [
-                {"start": "01:00", "end": "01:30", "title": "Komik An", "reason": "Sohbet tepkisi", "score": 85},
+                {"start": "01:00", "end": "01:30", "title": "siyah giyme işi", "reason": "Sohbet tepkisi", "score": 85, "focus_x": 0.72},
+                {"start": "01:40", "end": "02:05", "title": "ruhum 50 kanka", "reason": "Tepki", "score": 80, "focus_x": 1.8},
                 {"start": "02:00", "end": "02:05", "title": "Çok kısa", "reason": "5 sn", "score": 90},
                 {"start": "03:00", "end": "05:00", "title": "Çok uzun", "reason": "120 sn", "score": 90},
                 {"start": "04:00", "end": "03:50", "title": "Ters", "reason": "Hatalı", "score": 50},
@@ -329,11 +342,16 @@ mod tests {
         }"#;
 
         let parsed = parse_chunk_candidates_json(raw, chunk, 5400.0, 15, 90).expect("parse");
-        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].start_sec, 2700.0);
         assert_eq!(parsed[0].end_sec, 2730.0);
-        assert_eq!(parsed[0].title, "Komik An");
+        assert_eq!(parsed[0].title, "siyah giyme işi");
         assert_eq!(parsed[0].score, 85);
+        assert!((parsed[0].focus_x - 0.72).abs() < 1e-6);
+        assert!(
+            (parsed[1].focus_x - 1.0).abs() < 1e-6,
+            "focus_x > 1 clamps to 1.0"
+        );
     }
 
     #[test]
@@ -360,6 +378,7 @@ mod tests {
                 title: "A".to_string(),
                 reason: "r".to_string(),
                 score: 70,
+                focus_x: DEFAULT_FOCUS_X,
             },
             ClipCandidate {
                 start_sec: 120.0,
@@ -367,6 +386,7 @@ mod tests {
                 title: "B (en yüksek)".to_string(),
                 reason: "r".to_string(),
                 score: 95,
+                focus_x: DEFAULT_FOCUS_X,
             },
             ClipCandidate {
                 start_sec: 155.0,
@@ -374,6 +394,7 @@ mod tests {
                 title: "C (B ile çakışır)".to_string(),
                 reason: "r".to_string(),
                 score: 80,
+                focus_x: DEFAULT_FOCUS_X,
             },
             ClipCandidate {
                 start_sec: 160.0,
@@ -381,6 +402,7 @@ mod tests {
                 title: "D (tam bitişik, çakışmaz)".to_string(),
                 reason: "r".to_string(),
                 score: 60,
+                focus_x: DEFAULT_FOCUS_X,
             },
             ClipCandidate {
                 start_sec: 20.0,
@@ -388,6 +410,7 @@ mod tests {
                 title: "E (ayrı)".to_string(),
                 reason: "r".to_string(),
                 score: 50,
+                focus_x: DEFAULT_FOCUS_X,
             },
         ];
 

@@ -564,9 +564,10 @@ fn build_generate_content_request(file_uri: &str, prompt: &str) -> serde_json::V
                                 "end": { "type": "STRING" },
                                 "title": { "type": "STRING" },
                                 "reason": { "type": "STRING" },
-                                "score": { "type": "INTEGER" }
+                                "score": { "type": "INTEGER" },
+                                "focus_x": { "type": "NUMBER" }
                             },
-                            "required": ["start", "end", "title", "reason", "score"]
+                            "required": ["start", "end", "title", "reason", "score", "focus_x"]
                         }
                     }
                 },

@@ -134,6 +134,7 @@ impl Database {
                 reason TEXT NOT NULL,
                 score INTEGER NOT NULL,
                 layout TEXT NOT NULL,
+                focus_x REAL NOT NULL DEFAULT 0.5,
                 cut_done INTEGER NOT NULL DEFAULT 0,
                 section_start_sec REAL,
                 section_end_sec REAL,
@@ -164,6 +165,7 @@ impl Database {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(&conn, "recordings", "quota_resume_at", "INTEGER")?;
+        ensure_column(&conn, "clips", "focus_x", "REAL NOT NULL DEFAULT 0.5")?;
         ensure_column(&conn, "clips", "section_start_sec", "REAL")?;
         ensure_column(&conn, "clips", "section_end_sec", "REAL")?;
 
@@ -194,6 +196,18 @@ impl Database {
             ],
         )?;
 
+        // One-time migration: switch settings rows that still hold the untouched old default 'blur'
+        // to the new default layout 'larkcia'. Explicit later saves of 'blur' are preserved because
+        // user_version is bumped to 2.
+        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if user_version < 2 {
+            conn.execute(
+                "UPDATE settings SET default_layout = 'larkcia' WHERE id = 1 AND default_layout = 'blur'",
+                [],
+            )?;
+            conn.execute_batch("PRAGMA user_version = 2;")?;
+        }
+
         Ok(())
     }
 
@@ -211,7 +225,7 @@ impl Database {
             [],
             |row| {
                 let layout_str: String = row.get(5)?;
-                let layout = ClipLayout::parse(&layout_str).unwrap_or(ClipLayout::Blur);
+                let layout = ClipLayout::parse(&layout_str).unwrap_or(ClipLayout::Larkcia);
                 let backend_str: String = row.get(10)?;
                 let analysis_backend =
                     AnalysisBackend::parse(&backend_str).unwrap_or(AnalysisBackend::Agy);
@@ -953,12 +967,17 @@ impl Database {
 
         if existing_count == 0 {
             for candidate in candidates {
+                let focus_x = if candidate.focus_x.is_finite() {
+                    candidate.focus_x.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
                 tx.execute(
                     "
                     INSERT INTO clips (
                         recording_id, start_sec, end_sec, title, reason, score,
-                        layout, cut_done, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8)
+                        layout, focus_x, cut_done, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9)
                     ",
                     params![
                         recording_id,
@@ -968,6 +987,7 @@ impl Database {
                         candidate.reason,
                         candidate.score,
                         default_layout.as_str(),
+                        focus_x,
                         now,
                     ],
                 )?;
@@ -1012,7 +1032,7 @@ impl Database {
         let mut stmt = tx.prepare(
             "
             SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                   layout, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
             FROM clips
             WHERE recording_id = ?1
             ORDER BY start_sec ASC, id ASC
@@ -1114,7 +1134,7 @@ impl Database {
                 let mut stmt = conn.prepare(
                     "
                     SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                           layout, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+                           layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
                     FROM clips
                     WHERE recording_id = ?1
                     ORDER BY start_sec ASC, id ASC
@@ -1129,7 +1149,7 @@ impl Database {
                 let mut stmt = conn.prepare(
                     "
                     SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                           layout, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+                           layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
                     FROM clips
                     ORDER BY created_at DESC, id DESC
                     ",
@@ -1148,7 +1168,7 @@ impl Database {
         conn.query_row(
             "
             SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                   layout, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
             FROM clips
             WHERE id = ?1
             ",
@@ -1159,12 +1179,14 @@ impl Database {
         .map_err(CoreError::from)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_clip_after_recut(
         &self,
         clip_id: i64,
         start_sec: f64,
         end_sec: f64,
         layout: ClipLayout,
+        focus_x: f64,
         title: Option<&str>,
         section_range: Option<(f64, f64)>,
     ) -> Result<Clip> {
@@ -1174,6 +1196,11 @@ impl Database {
             Some((s, e)) => (Some(s), Some(e)),
             None => (None, None),
         };
+        let clamped_focus = if focus_x.is_finite() {
+            focus_x.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         match title {
             Some(new_title) => {
                 conn.execute(
@@ -1182,17 +1209,19 @@ impl Database {
                         start_sec = ?1,
                         end_sec = ?2,
                         layout = ?3,
-                        title = ?4,
+                        focus_x = ?4,
+                        title = ?5,
                         cut_done = 1,
-                        section_start_sec = COALESCE(?5, section_start_sec),
-                        section_end_sec = COALESCE(?6, section_end_sec),
-                        updated_at = ?7
-                    WHERE id = ?8
+                        section_start_sec = COALESCE(?6, section_start_sec),
+                        section_end_sec = COALESCE(?7, section_end_sec),
+                        updated_at = ?8
+                    WHERE id = ?9
                     ",
                     params![
                         start_sec,
                         end_sec,
                         layout.as_str(),
+                        clamped_focus,
                         new_title,
                         sec_start,
                         sec_end,
@@ -1208,16 +1237,18 @@ impl Database {
                         start_sec = ?1,
                         end_sec = ?2,
                         layout = ?3,
+                        focus_x = ?4,
                         cut_done = 1,
-                        section_start_sec = COALESCE(?4, section_start_sec),
-                        section_end_sec = COALESCE(?5, section_end_sec),
-                        updated_at = ?6
-                    WHERE id = ?7
+                        section_start_sec = COALESCE(?5, section_start_sec),
+                        section_end_sec = COALESCE(?6, section_end_sec),
+                        updated_at = ?7
+                    WHERE id = ?8
                     ",
                     params![
                         start_sec,
                         end_sec,
                         layout.as_str(),
+                        clamped_focus,
                         sec_start,
                         sec_end,
                         now,
@@ -1230,7 +1261,7 @@ impl Database {
         conn.query_row(
             "
             SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                   layout, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
             FROM clips
             WHERE id = ?1
             ",
@@ -1315,6 +1346,12 @@ fn map_clip_row(row: &Row<'_>) -> rusqlite::Result<Clip> {
     let layout = ClipLayout::parse(&layout_str).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
     })?;
+    let raw_focus: f64 = row.get(8)?;
+    let focus_x = if raw_focus.is_finite() {
+        raw_focus.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
 
     Ok(Clip {
         id: row.get(0)?,
@@ -1325,11 +1362,12 @@ fn map_clip_row(row: &Row<'_>) -> rusqlite::Result<Clip> {
         reason: row.get(5)?,
         score: row.get(6)?,
         layout,
-        cut_done: row.get::<_, i64>(8)? != 0,
-        section_start_sec: row.get(9)?,
-        section_end_sec: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        focus_x,
+        cut_done: row.get::<_, i64>(9)? != 0,
+        section_start_sec: row.get(10)?,
+        section_end_sec: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
     })
 }
 
@@ -1427,6 +1465,7 @@ mod tests {
         let db = Database::open(&db_path).expect("open legacy DB");
         let settings = db.get_settings().unwrap();
         assert_eq!(settings.channel, "eski_kanal");
+        assert_eq!(settings.default_layout, ClipLayout::Split);
         assert_eq!(settings.analysis_backend, AnalysisBackend::Agy);
         assert_eq!(settings.agy_model, "");
         assert!(!settings.full_hd_download);
@@ -1439,7 +1478,53 @@ mod tests {
         let clips = db.list_clips(Some(recs[0].id)).unwrap();
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].title, "Eski Klip");
+        assert!((clips[0].focus_x - 0.5).abs() < 1e-6);
         assert_eq!(clips[0].section_start_sec, None);
         assert_eq!(clips[0].section_end_sec, None);
+    }
+
+    #[test]
+    fn migrates_old_default_blur_to_larkcia_once_and_preserves_later_blur_choice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_blur.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    channel TEXT NOT NULL,
+                    poll_interval_sec INTEGER NOT NULL,
+                    gemini_model TEXT NOT NULL,
+                    min_clip_sec INTEGER NOT NULL,
+                    max_clip_sec INTEGER NOT NULL,
+                    default_layout TEXT NOT NULL,
+                    cam_x REAL NOT NULL,
+                    cam_y REAL NOT NULL,
+                    cam_w REAL NOT NULL,
+                    cam_h REAL NOT NULL
+                );
+                INSERT INTO settings VALUES (1, 'larkcia', 180, 'gemini-3.8-flash', 15, 90, 'blur', 0.72, 0.04, 0.26, 0.30);
+                ",
+            )
+            .unwrap();
+        }
+
+        // First open migrates untouched old default 'blur' -> 'larkcia'
+        let db = Database::open(&db_path).expect("open legacy blur DB");
+        let mut settings = db.get_settings().unwrap();
+        assert_eq!(settings.default_layout, ClipLayout::Larkcia);
+
+        // If user explicitly chooses 'blur' afterwards, reopening preserves 'blur'
+        settings.default_layout = ClipLayout::Blur;
+        db.save_settings(&settings).unwrap();
+        drop(db);
+
+        let reopened = Database::open(&db_path).expect("reopen DB");
+        assert_eq!(
+            reopened.get_settings().unwrap().default_layout,
+            ClipLayout::Blur
+        );
     }
 }

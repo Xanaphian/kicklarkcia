@@ -12,8 +12,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kicklarkcia_core::{
-    AnalysisBackend, Clip, ClipEdit, ClipLayout, CoreError, ProgressEvent, Recording, ScanResult,
-    Settings, ToolPaths,
+    validate_focus_x, AnalysisBackend, Clip, ClipEdit, ClipLayout, CoreError, ProgressEvent,
+    Recording, ScanResult, Settings, ToolPaths,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -102,6 +102,7 @@ pub struct RecutRequest {
     pub start_sec: f64,
     pub end_sec: f64,
     pub layout: ClipLayout,
+    pub focus_x: Option<f64>,
     pub title: Option<String>,
 }
 
@@ -450,6 +451,11 @@ pub async fn recut_clip(
         );
     }
 
+    let focus_x = req.focus_x.unwrap_or(clip.focus_x);
+    if let Err(err) = validate_focus_x(focus_x) {
+        return map_core_error(err);
+    }
+
     let clean_title = match req.title {
         Some(raw) => {
             let trimmed = raw.trim().to_string();
@@ -507,6 +513,7 @@ pub async fn recut_clip(
         start_sec: req.start_sec,
         end_sec: req.end_sec,
         layout: req.layout,
+        focus_x,
         title: clean_title,
     };
 

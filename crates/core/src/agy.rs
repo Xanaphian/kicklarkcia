@@ -436,9 +436,10 @@ pub fn build_agy_json_schema() -> Value {
                         "end": { "type": "string" },
                         "title": { "type": "string" },
                         "reason": { "type": "string" },
-                        "score": { "type": "integer" }
+                        "score": { "type": "integer" },
+                        "focus_x": { "type": "number" }
                     },
-                    "required": ["start", "end", "title", "reason", "score"]
+                    "required": ["start", "end", "title", "reason", "score", "focus_x"]
                 }
             }
         },
@@ -474,11 +475,15 @@ pub fn build_agy_prompt(
          - Hiçbir dosya oluşturma, düzenleme veya yazma.\n\
          - Videoyu gerçekten izleyip dinlemeden ASLA tahmin yürütme veya uydurma.\n\n\
          GÖREV: Bu video bir Kick \"Just Chatting\" (sohbet) yayınından alınmış {max_mm_ss} uzunluğunda bir bölümdür. \
-         Dikey kısa video (Shorts/Reels/TikTok) olabilecek en iyi sohbet, tepki, kahkaha ve komik anları seç.\n\
+         Dikey kısa video (Shorts/Reels/TikTok) olabilecek en iyi sohbet, tepki, kahkaha ve komik anları seç. \
+         Mümkün olduğunca 15-45 saniyelik klipleri tercih et; klip tam ilk cümleyle başlasın ve esprinin/tepkinin vurucu noktasında (punchline) bitsin.\n\
          JSON ÇIKTI ALANLARI:\n\
          - `watched` (boolean): Videonun görüntülerini ve sesini gerçekten okuyup incelediysen `true`, okuyamadıysan veya medya atlandıysa mutlaka `false` yaz.\n\
          - `evidence` (dizi): Videoyu gerçekten izlediğinin kanıtı olarak bölümün başı, ortası ve sonuna yayılmış EN AZ 3 somut gözlem yaz (her öğe: `{{\"time\": \"MM:SS\", \"what\": \"görülen/duyulan somut olay\"}}`). Tahmin etme.\n\
-         - `clips` (dizi): Her klip {min_clip_sec} ile {max_clip_sec} saniye arasında olmalı; `start` ve `end` bu bölümün başına göre `MM:SS` (00:00 ile {max_mm_ss} arasında, start < end); `title` ve `reason` Türkçe; `score` 0-100 tam sayı. Videoyu gerçekten izlediysen ve kayda değer an yoksa `clips: []` döndür."
+         - `clips` (dizi): Her klip {min_clip_sec} ile {max_clip_sec} saniye arasında olmalı (tercihen 15-45 sn); `start` ve `end` bu bölümün başına göre `MM:SS` (00:00 ile {max_mm_ss} arasında, start < end); \
+         `title` 2-5 kelimelik, tamamı küçük harfli, kuru ve komik Türkçe başlık olmalı (örnekler: \"siyah giyme işi\", \"ruhum 50 kanka\", \"gerçeklerin yüzümüze vuruş şekli\", \"her şeye bir şey bulma işi\", \"makarnayı abartma işi\"), clickbait, BÜYÜK HARF ve emoji KULLANMA; \
+         `reason` Türkçe kısa açıklama; `score` 0-100 tam sayı; `focus_x` 0.0 ile 1.0 arasında yayıncının yüzünün yatay merkez konumu (0.0 en sol, 0.5 tam orta, 1.0 en sağ; yüz görünmüyorsa 0.5). \
+         Videoyu gerçekten izlediysen ve kayda değer an yoksa `clips: []` döndür."
     )
 }
 
