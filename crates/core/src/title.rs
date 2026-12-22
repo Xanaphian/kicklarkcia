@@ -15,7 +15,7 @@ pub const TITLE_LAST_BASELINE_Y: f32 = 306.0;
 pub const TITLE_SAFE_BOTTOM_LIMIT_Y: i32 = 330;
 pub const TITLE_WEIGHT: f32 = 800.0;
 
-static RUBIK_FONT_BYTES: &[u8] = include_bytes!("../assets/rubik/Rubik-wght.ttf");
+pub const RUBIK_FONT_BYTES: &[u8] = include_bytes!("../assets/rubik/Rubik-wght.ttf");
 static RUBIK_BOLD_FONT: OnceLock<FontVec> = OnceLock::new();
 
 #[derive(Debug, Clone)]

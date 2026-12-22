@@ -120,7 +120,7 @@ impl Default for Settings {
             full_hd_download: false,
             min_clip_sec: DEFAULT_MIN_CLIP_SEC,
             max_clip_sec: DEFAULT_MAX_CLIP_SEC,
-            default_layout: ClipLayout::Larkcia,
+            default_layout: ClipLayout::Wide,
             camera_rect: CameraRect::default(),
         }
     }
@@ -304,7 +304,7 @@ mod tests {
         let s = Settings::default();
         assert!(s.validate().is_ok());
         assert_eq!(s.analysis_backend, AnalysisBackend::Agy);
-        assert_eq!(s.default_layout, ClipLayout::Larkcia);
+        assert_eq!(s.default_layout, ClipLayout::Wide);
         assert!(s.agy_model.is_empty());
         assert!(!s.full_hd_download);
     }

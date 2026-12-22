@@ -38,14 +38,18 @@ pub use kick::{
     FORMAT_SECTION_1080P,
 };
 pub use media::{
-    build_filter_complex, compute_larkcia_crop, FfmpegMedia, LarkciaCrop, MediaInfo,
-    MAX_ANALYSIS_PART_BYTES,
+    build_filter_complex, compute_larkcia_crop, EncodeProgressFn, FfmpegMedia, LarkciaCrop,
+    MediaInfo, FILMSTRIP_FRAMES, FILMSTRIP_TILE_HEIGHT, FILMSTRIP_TILE_WIDTH,
+    MAX_ANALYSIS_PART_BYTES, THUMB_WIDTH,
 };
 pub use models::{
     Clip, ClipCandidate, ClipEdit, ClipLayout, PipelineStep, ProgressEvent, Recording,
     RecordingStatus, ScanResult, DEFAULT_FOCUS_X,
 };
-pub use pipeline::{CoreConfig, CoreService};
+pub use pipeline::{
+    compute_padded_section_range, CoreConfig, CoreService, RecutProgressFn,
+    DEFAULT_SECTION_MARGIN_SEC, MAX_PARALLEL_SECTION_DOWNLOADS,
+};
 pub use process::{CommandOutput, ToolPaths};
 pub use settings::{
     validate_agy_model, validate_channel_slug, validate_clip_times, validate_focus_x,
@@ -54,4 +58,5 @@ pub use settings::{
 };
 pub use title::{
     render_title_png, sanitize_title_text, turkish_lowercase, write_title_png, RenderedTitle,
+    RUBIK_FONT_BYTES,
 };

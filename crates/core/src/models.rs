@@ -91,6 +91,7 @@ fn default_focus_x() -> f64 {
 #[serde(rename_all = "snake_case")]
 pub enum ClipLayout {
     #[default]
+    Wide,
     Larkcia,
     Blur,
     Split,
@@ -99,6 +100,7 @@ pub enum ClipLayout {
 impl ClipLayout {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Wide => "wide",
             Self::Larkcia => "larkcia",
             Self::Blur => "blur",
             Self::Split => "split",
@@ -107,11 +109,12 @@ impl ClipLayout {
 
     pub fn parse(value: &str) -> Result<Self> {
         match value {
+            "wide" => Ok(Self::Wide),
             "larkcia" => Ok(Self::Larkcia),
             "blur" => Ok(Self::Blur),
             "split" => Ok(Self::Split),
             other => Err(CoreError::Validation(format!(
-                "Geçersiz klip düzeni: {other}. 'larkcia', 'blur' veya 'split' olmalıdır."
+                "Geçersiz klip düzeni: {other}. 'wide', 'larkcia', 'blur' veya 'split' olmalıdır."
             ))),
         }
     }

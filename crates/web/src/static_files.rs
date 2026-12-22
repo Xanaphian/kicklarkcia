@@ -5,7 +5,28 @@ use axum::response::{IntoResponse, Response};
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const STYLES_CSS: &str = include_str!("../static/styles.css");
 const APP_JS: &str = include_str!("../static/app.js");
+const API_JS: &str = include_str!("../static/api.js");
+const ICONS_JS: &str = include_str!("../static/icons.js");
+const FORMAT_JS: &str = include_str!("../static/format.js");
+const CLIPS_JS: &str = include_str!("../static/clips.js");
+const EDITOR_JS: &str = include_str!("../static/editor.js");
+const RECORDINGS_JS: &str = include_str!("../static/recordings.js");
+const SETTINGS_JS: &str = include_str!("../static/settings.js");
 const FAVICON_SVG: &str = include_str!("../static/favicon.svg");
+
+fn js_response(body: &'static str) -> Response {
+    (
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        body,
+    )
+        .into_response()
+}
 
 pub async fn index_html() -> Response {
     (
@@ -36,17 +57,35 @@ pub async fn styles_css() -> Response {
 }
 
 pub async fn app_js() -> Response {
-    (
-        [
-            (
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/javascript; charset=utf-8"),
-            ),
-            (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-        ],
-        APP_JS,
-    )
-        .into_response()
+    js_response(APP_JS)
+}
+
+pub async fn api_js() -> Response {
+    js_response(API_JS)
+}
+
+pub async fn icons_js() -> Response {
+    js_response(ICONS_JS)
+}
+
+pub async fn format_js() -> Response {
+    js_response(FORMAT_JS)
+}
+
+pub async fn clips_js() -> Response {
+    js_response(CLIPS_JS)
+}
+
+pub async fn editor_js() -> Response {
+    js_response(EDITOR_JS)
+}
+
+pub async fn recordings_js() -> Response {
+    js_response(RECORDINGS_JS)
+}
+
+pub async fn settings_js() -> Response {
+    js_response(SETTINGS_JS)
 }
 
 pub async fn favicon_svg() -> Response {
@@ -59,6 +98,20 @@ pub async fn favicon_svg() -> Response {
             ),
         ],
         FAVICON_SVG,
+    )
+        .into_response()
+}
+
+pub async fn rubik_ttf() -> Response {
+    (
+        [
+            (CONTENT_TYPE, HeaderValue::from_static("font/ttf")),
+            (
+                CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            ),
+        ],
+        kicklarkcia_core::RUBIK_FONT_BYTES,
     )
         .into_response()
 }

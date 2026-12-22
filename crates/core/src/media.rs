@@ -1,17 +1,27 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
-
 use tracing::warn;
 
 use crate::error::{CoreError, Result};
 use crate::models::ClipLayout;
-use crate::process::{run_command_capture, ToolPaths, DEFAULT_STDERR_TAIL_BYTES};
+use crate::process::{
+    run_command_capture, run_command_streaming, ToolPaths, DEFAULT_STDERR_TAIL_BYTES,
+};
 use crate::settings::{validate_focus_x, CameraRect};
 use crate::title::write_title_png;
 
 pub const MAX_ANALYSIS_PART_BYTES: u64 = 14 * 1024 * 1024;
+pub const FILMSTRIP_FRAMES: usize = 24;
+pub const FILMSTRIP_TILE_WIDTH: u32 = 160;
+pub const FILMSTRIP_TILE_HEIGHT: u32 = 90;
+pub const THUMB_WIDTH: u32 = 640;
+
+static MEDIA_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+pub type EncodeProgressFn = Box<dyn FnMut(f64) + Send>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaInfo {
@@ -22,6 +32,7 @@ pub struct MediaInfo {
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
     pub pix_fmt: Option<String>,
+    pub fps: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -335,7 +346,555 @@ impl FfmpegMedia {
         Ok(())
     }
 
-    /// Cuts a 1080x1920 H.264/AAC MP4 clip into `tmp_dest` and renames it to `final_dest` on success.
+    /// Remuxes an MP4 with `-c copy -movflags +faststart` using temp-file + atomic rename.
+    pub async fn remux_faststart(&self, input: &Path, final_dest: &Path) -> Result<()> {
+        if let Some(parent) = final_dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp_dest = temp_sibling_mp4(final_dest);
+
+        let args: Vec<OsString> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-i".into(),
+            input.as_os_str().to_os_string(),
+            "-c".into(),
+            "copy".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            "-f".into(),
+            "mp4".into(),
+            tmp_dest.as_os_str().to_os_string(),
+        ];
+
+        let out = run_command_capture(&self.ffmpeg_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+        if !out.success {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(classify_ffmpeg_error(out.status_code, &out.stderr_tail));
+        }
+
+        tokio::fs::rename(&tmp_dest, final_dest).await?;
+        Ok(())
+    }
+
+    /// Slices a padded section locally from a full source recording with `-c copy -movflags +faststart`.
+    pub async fn slice_section_faststart(
+        &self,
+        source: &Path,
+        final_dest: &Path,
+        start_sec: f64,
+        duration_sec: f64,
+    ) -> Result<()> {
+        if let Some(parent) = final_dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp_dest = temp_sibling_mp4(final_dest);
+
+        let args: Vec<OsString> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-ss".into(),
+            format!("{start_sec:.3}").into(),
+            "-i".into(),
+            source.as_os_str().to_os_string(),
+            "-t".into(),
+            format!("{duration_sec:.3}").into(),
+            "-c".into(),
+            "copy".into(),
+            "-avoid_negative_ts".into(),
+            "make_zero".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            "-f".into(),
+            "mp4".into(),
+            tmp_dest.as_os_str().to_os_string(),
+        ];
+
+        let out = run_command_capture(&self.ffmpeg_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+        if !out.success {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(classify_ffmpeg_error(out.status_code, &out.stderr_tail));
+        }
+
+        tokio::fs::rename(&tmp_dest, final_dest).await?;
+        Ok(())
+    }
+
+    /// Finds the timestamp of the last video keyframe at or before `target_sec` using
+    /// `ffprobe -skip_frame nokey` limited with `-read_intervals`.
+    pub async fn find_last_keyframe_at_or_before(
+        &self,
+        input: &Path,
+        target_sec: f64,
+    ) -> Result<Option<f64>> {
+        let clamped_target = target_sec.max(0.0);
+        let win_start = (clamped_target - 15.0).max(0.0);
+        let win_end = clamped_target + 0.1;
+
+        let interval = if win_start > 0.0 {
+            format!("{win_start:.3}%{win_end:.3}")
+        } else {
+            format!("%{win_end:.3}")
+        };
+
+        let mut keyframes = self.probe_keyframes_in_interval(input, &interval).await?;
+        let mut best = keyframes
+            .iter()
+            .copied()
+            .filter(|&ts| ts <= clamped_target + 0.005)
+            .fold(None::<f64>, |acc, ts| {
+                Some(acc.map_or(ts, |prev| prev.max(ts)))
+            });
+
+        if best.is_none() && win_start > 0.0 {
+            let fallback_interval = format!("%{win_end:.3}");
+            keyframes = self
+                .probe_keyframes_in_interval(input, &fallback_interval)
+                .await?;
+            best = keyframes
+                .iter()
+                .copied()
+                .filter(|&ts| ts <= clamped_target + 0.005)
+                .fold(None::<f64>, |acc, ts| {
+                    Some(acc.map_or(ts, |prev| prev.max(ts)))
+                });
+        }
+
+        Ok(best.map(|ts| ts.max(0.0)))
+    }
+
+    async fn probe_keyframes_in_interval(
+        &self,
+        input: &Path,
+        read_interval: &str,
+    ) -> Result<Vec<f64>> {
+        let args: Vec<OsString> = vec![
+            "-v".into(),
+            "error".into(),
+            "-select_streams".into(),
+            "v:0".into(),
+            "-skip_frame".into(),
+            "nokey".into(),
+            "-read_intervals".into(),
+            read_interval.into(),
+            "-show_entries".into(),
+            "frame=best_effort_timestamp_time,pts_time,pkt_dts_time".into(),
+            "-print_format".into(),
+            "json".into(),
+            "-i".into(),
+            input.as_os_str().to_os_string(),
+        ];
+
+        let out = run_command_capture(&self.ffprobe_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+        if !out.success {
+            return Err(CoreError::ExternalCommand {
+                tool: "ffprobe".to_string(),
+                code: out.status_code,
+                stderr: out.stderr_tail.trim().to_string(),
+            });
+        }
+
+        parse_ffprobe_keyframe_times(&out.stdout)
+    }
+
+    /// Probes the first decoded video frame of `input` and returns whether it is a keyframe.
+    pub async fn first_frame_is_keyframe(&self, input: &Path) -> Result<bool> {
+        let args: Vec<OsString> = vec![
+            "-v".into(),
+            "error".into(),
+            "-select_streams".into(),
+            "v:0".into(),
+            "-read_intervals".into(),
+            "%+#1".into(),
+            "-show_entries".into(),
+            "frame=key_frame,flags".into(),
+            "-print_format".into(),
+            "json".into(),
+            "-i".into(),
+            input.as_os_str().to_os_string(),
+        ];
+
+        let out = run_command_capture(&self.ffprobe_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+        if !out.success {
+            return Err(CoreError::ExternalCommand {
+                tool: "ffprobe".to_string(),
+                code: out.status_code,
+                stderr: out.stderr_tail.trim().to_string(),
+            });
+        }
+
+        let parsed: FfprobeFramesOutput = serde_json::from_str(&out.stdout)?;
+        let Some(first) = parsed.frames.unwrap_or_default().into_iter().next() else {
+            return Ok(false);
+        };
+        Ok(first.key_frame == Some(1)
+            || first
+                .flags
+                .as_deref()
+                .is_some_and(|f| f.contains('K') || f.contains('k')))
+    }
+
+    /// Automatic cut in `wide`: stream copy from the section starting at the last video
+    /// keyframe at or before `rel_start` (keeping `rel_end`). Falls back to a `wide` encode
+    /// if the source is taller than 1080p, not h264/aac, or stream copy fails.
+    /// Returns the actual relative start timestamp (seconds in `source`) of the produced clip.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cut_wide_auto(
+        &self,
+        source: &Path,
+        info: &MediaInfo,
+        tmp_dest: &Path,
+        final_dest: &Path,
+        rel_start: f64,
+        rel_end: f64,
+    ) -> Result<f64> {
+        if let Some(parent) = final_dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if let Some(parent) = tmp_dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let is_h264 = info.video_codec.as_deref() == Some("h264");
+        let is_aac_or_silent = !info.has_audio || info.audio_codec.as_deref() == Some("aac");
+        let can_copy = info.height <= 1080 && is_h264 && is_aac_or_silent;
+
+        if can_copy {
+            let kf_res = self
+                .find_last_keyframe_at_or_before(source, rel_start)
+                .await;
+            let snapped_start = match kf_res {
+                Ok(Some(kf)) => kf.clamp(0.0, rel_start),
+                Ok(None) => 0.0,
+                Err(err) => {
+                    warn!(error = %err, "Anahtar kare bulunamadı, yeniden kodlamaya geçiliyor");
+                    return self
+                        .cut_wide_encode_fallback(
+                            source, info, tmp_dest, final_dest, rel_start, rel_end,
+                        )
+                        .await;
+                }
+            };
+
+            let len = (rel_end - snapped_start).max(0.1);
+            let args: Vec<OsString> = vec![
+                "-y".into(),
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-ss".into(),
+                format!("{snapped_start:.6}").into(),
+                "-i".into(),
+                source.as_os_str().to_os_string(),
+                "-t".into(),
+                format!("{len:.6}").into(),
+                "-c".into(),
+                "copy".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+                "-f".into(),
+                "mp4".into(),
+                tmp_dest.as_os_str().to_os_string(),
+            ];
+
+            match run_command_capture(&self.ffmpeg_path, &args, DEFAULT_STDERR_TAIL_BYTES).await {
+                Ok(out) if out.success => {
+                    let valid = tokio::fs::metadata(tmp_dest)
+                        .await
+                        .is_ok_and(|m| m.len() > 0)
+                        && self.probe(tmp_dest).await.is_ok();
+                    if valid {
+                        tokio::fs::rename(tmp_dest, final_dest).await?;
+                        return Ok(snapped_start);
+                    }
+                    warn!("Akış kopyası geçersiz çıktı üretti, yeniden kodlamaya geçiliyor");
+                }
+                Ok(out) => {
+                    warn!(
+                        stderr = %out.stderr_tail.trim(),
+                        "Akış kopyası başarısız oldu, yeniden kodlamaya geçiliyor"
+                    );
+                }
+                Err(err) => {
+                    warn!(error = %err, "Akış kopyası hatası, yeniden kodlamaya geçiliyor");
+                }
+            }
+            let _ = tokio::fs::remove_file(tmp_dest).await;
+        }
+
+        self.cut_wide_encode_fallback(source, info, tmp_dest, final_dest, rel_start, rel_end)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn cut_wide_encode_fallback(
+        &self,
+        source: &Path,
+        info: &MediaInfo,
+        tmp_dest: &Path,
+        final_dest: &Path,
+        rel_start: f64,
+        rel_end: f64,
+    ) -> Result<f64> {
+        self.cut_wide_encode_inner(
+            source,
+            info,
+            tmp_dest,
+            final_dest,
+            rel_start,
+            rel_end,
+            info.height > 1080,
+            None,
+        )
+        .await?;
+        Ok(rel_start)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn cut_wide_encode_inner(
+        &self,
+        source: &Path,
+        info: &MediaInfo,
+        tmp_dest: &Path,
+        final_dest: &Path,
+        start_sec: f64,
+        end_sec: f64,
+        cap_1080p: bool,
+        on_progress: Option<EncodeProgressFn>,
+    ) -> Result<()> {
+        if let Some(parent) = final_dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if let Some(parent) = tmp_dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let duration = (end_sec - start_sec).max(0.1);
+        let mut args: Vec<OsString> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+        ];
+
+        if on_progress.is_some() {
+            args.extend([
+                OsString::from("-progress"),
+                OsString::from("pipe:1"),
+                OsString::from("-nostats"),
+            ]);
+        }
+
+        args.extend([
+            OsString::from("-ss"),
+            OsString::from(format!("{start_sec:.6}")),
+            OsString::from("-i"),
+            source.as_os_str().to_os_string(),
+            OsString::from("-t"),
+            OsString::from(format!("{duration:.6}")),
+        ]);
+
+        if cap_1080p {
+            args.extend([OsString::from("-vf"), OsString::from("scale=-2:1080")]);
+        }
+
+        args.extend([
+            OsString::from("-c:v"),
+            OsString::from("libx264"),
+            OsString::from("-preset"),
+            OsString::from("superfast"),
+            OsString::from("-crf"),
+            OsString::from("18"),
+            OsString::from("-pix_fmt"),
+            OsString::from("yuv420p"),
+        ]);
+
+        if info.has_audio {
+            if info.audio_codec.as_deref() == Some("aac") || !cap_1080p {
+                args.extend([OsString::from("-c:a"), OsString::from("copy")]);
+            } else {
+                args.extend([
+                    OsString::from("-c:a"),
+                    OsString::from("aac"),
+                    OsString::from("-b:a"),
+                    OsString::from("128k"),
+                ]);
+            }
+        } else {
+            args.push("-an".into());
+        }
+
+        args.extend([
+            OsString::from("-movflags"),
+            OsString::from("+faststart"),
+            OsString::from("-f"),
+            OsString::from("mp4"),
+            tmp_dest.as_os_str().to_os_string(),
+        ]);
+
+        let out = self
+            .run_ffmpeg_with_optional_progress(&args, duration, on_progress)
+            .await?;
+        if !out.success {
+            let _ = tokio::fs::remove_file(tmp_dest).await;
+            return Err(classify_ffmpeg_error(out.status_code, &out.stderr_tail));
+        }
+
+        tokio::fs::rename(tmp_dest, final_dest).await?;
+        Ok(())
+    }
+
+    async fn run_ffmpeg_with_optional_progress(
+        &self,
+        args: &[OsString],
+        total_duration_sec: f64,
+        on_progress: Option<EncodeProgressFn>,
+    ) -> Result<crate::process::CommandOutput> {
+        match on_progress {
+            Some(mut cb) => {
+                let dur = total_duration_sec.max(0.1);
+                run_command_streaming(
+                    &self.ffmpeg_path,
+                    args,
+                    DEFAULT_STDERR_TAIL_BYTES,
+                    move |line| {
+                        if let Some(secs) = parse_ffmpeg_progress_time_sec(line) {
+                            let pct = ((secs / dur) * 100.0).clamp(0.0, 99.0);
+                            cb(pct);
+                        } else if line == "progress=end" {
+                            cb(100.0);
+                        }
+                    },
+                )
+                .await
+            }
+            None => run_command_capture(&self.ffmpeg_path, args, DEFAULT_STDERR_TAIL_BYTES).await,
+        }
+    }
+
+    /// Generates a 640px-wide 16:9 JPEG thumbnail from `source` at `offset_sec` in one ffmpeg call.
+    pub async fn generate_thumbnail(
+        &self,
+        source: &Path,
+        offset_sec: f64,
+        final_dest: &Path,
+    ) -> Result<()> {
+        if let Some(parent) = final_dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp_dest = temp_sibling_jpg(final_dest);
+        let safe_offset = offset_sec.max(0.0);
+
+        let args: Vec<OsString> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-ss".into(),
+            format!("{safe_offset:.3}").into(),
+            "-i".into(),
+            source.as_os_str().to_os_string(),
+            "-frames:v".into(),
+            "1".into(),
+            "-vf".into(),
+            format!("scale={THUMB_WIDTH}:-2").into(),
+            "-q:v".into(),
+            "4".into(),
+            "-f".into(),
+            "mjpeg".into(),
+            tmp_dest.as_os_str().to_os_string(),
+        ];
+
+        let out = run_command_capture(&self.ffmpeg_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+        if !out.success {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(classify_ffmpeg_error(out.status_code, &out.stderr_tail));
+        }
+
+        tokio::fs::rename(&tmp_dest, final_dest).await?;
+        Ok(())
+    }
+
+    /// Generates a horizontal filmstrip JPEG of 24 evenly spaced 160x90 frames (3840x90)
+    /// across `duration_sec` of `source` in a single fast ffmpeg call (seek per frame).
+    pub async fn generate_filmstrip(
+        &self,
+        source: &Path,
+        duration_sec: f64,
+        final_dest: &Path,
+    ) -> Result<()> {
+        if let Some(parent) = final_dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp_dest = temp_sibling_jpg(final_dest);
+        let safe_dur = duration_sec.max(0.1);
+        let max_seek = (safe_dur - 0.15).max(0.0);
+
+        let mut args: Vec<OsString> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+        ];
+
+        let mut filter_parts = Vec::with_capacity(FILMSTRIP_FRAMES + 1);
+        let mut hstack_inputs = String::with_capacity(FILMSTRIP_FRAMES * 5);
+
+        for i in 0..FILMSTRIP_FRAMES {
+            let t = ((i as f64 + 0.5) / (FILMSTRIP_FRAMES as f64) * safe_dur).clamp(0.0, max_seek);
+            // The preceding keyframe is close enough for a filmstrip and needs a single decode.
+            args.extend([
+                OsString::from("-threads"),
+                OsString::from("1"),
+                OsString::from("-noaccurate_seek"),
+                OsString::from("-ss"),
+                OsString::from(format!("{t:.3}")),
+                OsString::from("-i"),
+                source.as_os_str().to_os_string(),
+            ]);
+            filter_parts.push(format!(
+                "[{i}:v]trim=end_frame=1,setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1[f{i}]",
+                w = FILMSTRIP_TILE_WIDTH,
+                h = FILMSTRIP_TILE_HEIGHT,
+            ));
+            hstack_inputs.push_str(&format!("[f{i}]"));
+        }
+
+        filter_parts.push(format!(
+            "{hstack_inputs}hstack=inputs={FILMSTRIP_FRAMES}[vout]"
+        ));
+        let filter_complex = filter_parts.join(";");
+
+        args.extend([
+            OsString::from("-filter_complex"),
+            OsString::from(filter_complex),
+            OsString::from("-map"),
+            OsString::from("[vout]"),
+            OsString::from("-frames:v"),
+            OsString::from("1"),
+            OsString::from("-q:v"),
+            OsString::from("5"),
+            OsString::from("-f"),
+            OsString::from("mjpeg"),
+            tmp_dest.as_os_str().to_os_string(),
+        ]);
+
+        let out = run_command_capture(&self.ffmpeg_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+        if !out.success {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(classify_ffmpeg_error(out.status_code, &out.stderr_tail));
+        }
+
+        tokio::fs::rename(&tmp_dest, final_dest).await?;
+        Ok(())
+    }
+
+    /// Cuts a clip (in `wide` or vertical `larkcia`/`blur`/`split` layout) into `tmp_dest`
+    /// and renames it to `final_dest` on success.
     #[allow(clippy::too_many_arguments)]
     pub async fn cut_clip(
         &self,
@@ -350,6 +909,53 @@ impl FfmpegMedia {
         focus_x: f64,
         title: &str,
     ) -> Result<()> {
+        self.cut_clip_with_progress(
+            source,
+            info,
+            tmp_dest,
+            final_dest,
+            start_sec,
+            end_sec,
+            layout,
+            camera_rect,
+            focus_x,
+            title,
+            None,
+        )
+        .await
+    }
+
+    /// Cuts a clip with optional real-time progress reporting via ffmpeg `-progress`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cut_clip_with_progress(
+        &self,
+        source: &Path,
+        info: &MediaInfo,
+        tmp_dest: &Path,
+        final_dest: &Path,
+        start_sec: f64,
+        end_sec: f64,
+        layout: ClipLayout,
+        camera_rect: CameraRect,
+        focus_x: f64,
+        title: &str,
+        on_progress: Option<EncodeProgressFn>,
+    ) -> Result<()> {
+        if layout == ClipLayout::Wide {
+            return self
+                .cut_wide_encode_inner(
+                    source,
+                    info,
+                    tmp_dest,
+                    final_dest,
+                    start_sec,
+                    end_sec,
+                    false,
+                    on_progress,
+                )
+                .await;
+        }
+
         camera_rect.validate()?;
         validate_focus_x(focus_x)?;
         if let Some(parent) = final_dest.parent() {
@@ -385,11 +991,22 @@ impl FfmpegMedia {
             "-hide_banner".into(),
             "-loglevel".into(),
             "error".into(),
-            "-ss".into(),
-            format!("{start_sec:.3}").into(),
-            "-i".into(),
-            source.as_os_str().to_os_string(),
         ];
+
+        if on_progress.is_some() {
+            args.extend([
+                OsString::from("-progress"),
+                OsString::from("pipe:1"),
+                OsString::from("-nostats"),
+            ]);
+        }
+
+        args.extend([
+            OsString::from("-ss"),
+            OsString::from(format!("{start_sec:.3}")),
+            OsString::from("-i"),
+            source.as_os_str().to_os_string(),
+        ]);
 
         if let Some(ref png_path) = title_png_path {
             args.extend([OsString::from("-i"), png_path.as_os_str().to_os_string()]);
@@ -433,7 +1050,9 @@ impl FfmpegMedia {
             tmp_dest.as_os_str().to_os_string(),
         ]);
 
-        let out = run_command_capture(&self.ffmpeg_path, &args, DEFAULT_STDERR_TAIL_BYTES).await;
+        let out = self
+            .run_ffmpeg_with_optional_progress(&args, duration, on_progress)
+            .await;
         if let Some(ref png_path) = title_png_path {
             let _ = tokio::fs::remove_file(png_path).await;
         }
@@ -507,6 +1126,7 @@ pub fn build_filter_complex(
     has_title_overlay: bool,
 ) -> String {
     match layout {
+        ClipLayout::Wide => String::new(),
         ClipLayout::Larkcia => {
             let crop = compute_larkcia_crop(src_width, src_height, focus_x);
             if has_title_overlay {
@@ -551,19 +1171,72 @@ pub fn build_filter_complex(
 }
 
 fn temp_sibling_mp4(dest: &Path) -> PathBuf {
+    let nonce = MEDIA_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let stem = dest
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "output".to_string());
-    dest.with_file_name(format!("{stem}.tmp.mp4"))
+    dest.with_file_name(format!("{stem}.{nonce}.tmp.mp4"))
+}
+
+fn temp_sibling_jpg(dest: &Path) -> PathBuf {
+    let nonce = MEDIA_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "thumb".to_string());
+    dest.with_file_name(format!("{stem}.{nonce}.tmp.jpg"))
 }
 
 fn temp_sibling_png(dest: &Path) -> PathBuf {
+    let nonce = MEDIA_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let stem = dest
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "title".to_string());
-    dest.with_file_name(format!("{stem}.title.png"))
+    dest.with_file_name(format!("{stem}.{nonce}.title.png"))
+}
+
+fn parse_ffmpeg_progress_time_sec(line: &str) -> Option<f64> {
+    if let Some(raw) = line.strip_prefix("out_time_us=") {
+        let us = raw.trim().parse::<i64>().ok()?;
+        if us >= 0 {
+            return Some((us as f64) / 1_000_000.0);
+        }
+        return None;
+    }
+    if let Some(raw) = line.strip_prefix("out_time=") {
+        let parts: Vec<&str> = raw.trim().split(':').collect();
+        if parts.len() == 3 {
+            let h: f64 = parts[0].parse().ok()?;
+            let m: f64 = parts[1].parse().ok()?;
+            let s: f64 = parts[2].parse().ok()?;
+            let total = h * 3600.0 + m * 60.0 + s;
+            if total.is_finite() && total >= 0.0 {
+                return Some(total);
+            }
+        }
+    }
+    None
+}
+
+fn parse_rational_fps(raw: Option<&str>) -> Option<f64> {
+    let s = raw?.trim();
+    if let Some((num_s, den_s)) = s.split_once('/') {
+        let num: f64 = num_s.parse().ok()?;
+        let den: f64 = den_s.parse().ok()?;
+        if den > 0.0 && num > 0.0 {
+            let fps = num / den;
+            if fps.is_finite() && fps > 0.0 {
+                return Some(fps);
+            }
+        }
+    } else if let Ok(v) = s.parse::<f64>() {
+        if v.is_finite() && v > 0.0 {
+            return Some(v);
+        }
+    }
+    None
 }
 
 fn classify_ffmpeg_error(status_code: Option<i32>, stderr: &str) -> CoreError {
@@ -604,6 +1277,49 @@ struct FfprobeStream {
     height: Option<u32>,
     pix_fmt: Option<String>,
     duration: Option<String>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeFramesOutput {
+    frames: Option<Vec<FfprobeFrame>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeFrame {
+    best_effort_timestamp_time: Option<String>,
+    pts_time: Option<String>,
+    pkt_dts_time: Option<String>,
+    key_frame: Option<i32>,
+    flags: Option<String>,
+}
+
+fn parse_ffprobe_keyframe_times(raw: &str) -> Result<Vec<f64>> {
+    let parsed: FfprobeFramesOutput = serde_json::from_str(raw)?;
+    let mut times = Vec::new();
+    for frame in parsed.frames.unwrap_or_default() {
+        let ts = frame
+            .best_effort_timestamp_time
+            .as_deref()
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| {
+                frame
+                    .pts_time
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok())
+            })
+            .or_else(|| {
+                frame
+                    .pkt_dts_time
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok())
+            });
+        if let Some(t) = ts.filter(|t| t.is_finite()) {
+            times.push(t);
+        }
+    }
+    Ok(times)
 }
 
 fn parse_ffprobe_json(raw: &str) -> Result<MediaInfo> {
@@ -643,6 +1359,9 @@ fn parse_ffprobe_json(raw: &str) -> Result<MediaInfo> {
         ));
     }
 
+    let fps = parse_rational_fps(video.avg_frame_rate.as_deref())
+        .or_else(|| parse_rational_fps(video.r_frame_rate.as_deref()));
+
     Ok(MediaInfo {
         duration_sec,
         width,
@@ -651,6 +1370,7 @@ fn parse_ffprobe_json(raw: &str) -> Result<MediaInfo> {
         video_codec: video.codec_name.clone(),
         audio_codec: audio.and_then(|a| a.codec_name.clone()),
         pix_fmt: video.pix_fmt.clone(),
+        fps,
     })
 }
 

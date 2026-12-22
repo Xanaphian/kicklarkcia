@@ -13,7 +13,7 @@ use axum::Router;
 use kicklarkcia_core::{ApiKeySource, CoreService};
 use tokio::sync::{broadcast, watch};
 
-use crate::api::{RecutState, ToolsStatus, WebEvent};
+use crate::api::{RecutState, SourcePrepareState, ToolsStatus, WebEvent};
 use crate::security::security_middleware;
 
 pub const DEFAULT_PORT: u16 = 4950;
@@ -26,6 +26,7 @@ pub struct AppState {
     pub api_key_source: ApiKeySource,
     pub tools_status: Arc<RwLock<ToolsStatus>>,
     pub recut_states: Arc<RwLock<HashMap<i64, RecutState>>>,
+    pub prepare_states: Arc<RwLock<HashMap<i64, SourcePrepareState>>>,
     pub web_events_tx: broadcast::Sender<WebEvent>,
     pub shutdown_tx: watch::Sender<bool>,
 }
@@ -55,6 +56,7 @@ impl AppState {
             api_key_source,
             tools_status: Arc::new(RwLock::new(tools_status)),
             recut_states: Arc::new(RwLock::new(HashMap::new())),
+            prepare_states: Arc::new(RwLock::new(HashMap::new())),
             web_events_tx,
             shutdown_tx,
         }
@@ -67,7 +69,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(static_files::index_html))
         .route("/static/styles.css", get(static_files::styles_css))
         .route("/static/app.js", get(static_files::app_js))
+        .route("/static/api.js", get(static_files::api_js))
+        .route("/static/icons.js", get(static_files::icons_js))
+        .route("/static/format.js", get(static_files::format_js))
+        .route("/static/clips.js", get(static_files::clips_js))
+        .route("/static/editor.js", get(static_files::editor_js))
+        .route("/static/recordings.js", get(static_files::recordings_js))
+        .route("/static/settings.js", get(static_files::settings_js))
         .route("/static/favicon.svg", get(static_files::favicon_svg))
+        .route("/static/rubik.ttf", get(static_files::rubik_ttf))
         // JSON API
         .route("/api/status", get(api::get_status))
         .route("/api/events", get(api::events_sse))
@@ -81,6 +91,26 @@ pub fn build_router(state: AppState) -> Router {
             get(api::get_clip).delete(api::delete_clip),
         )
         .route("/api/clips/{id}/recut", post(api::recut_clip))
+        .route(
+            "/api/clips/{id}/thumb",
+            get(api::get_clip_thumb).head(api::get_clip_thumb),
+        )
+        .route(
+            "/api/clips/{id}/strip",
+            get(api::get_clip_strip).head(api::get_clip_strip),
+        )
+        .route(
+            "/api/clips/{id}/source",
+            get(api::stream_clip_source).head(api::stream_clip_source),
+        )
+        .route(
+            "/api/clips/{id}/source/download",
+            get(api::download_clip_source).head(api::download_clip_source),
+        )
+        .route(
+            "/api/clips/{id}/source/prepare",
+            post(api::prepare_clip_source),
+        )
         .route(
             "/api/clips/{id}/video",
             get(api::stream_clip_video).head(api::stream_clip_video),

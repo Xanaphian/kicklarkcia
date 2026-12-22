@@ -44,23 +44,26 @@ tek yayın işlenir.
      kaldığı parçadan sürer. Biten parça yeniden izletilmez.
    - Zamanlar parça içi `MM:SS` gelir; parça başlangıcı eklenir. Doğrula: `start < end`,
      video sınırları içinde, 15-90 sn. Örtüşen adayları puana göre tekilleştir.
-4. **Kesme.** Her klip aralığı birkaç saniye payla `--download-sections` ile en fazla 1080p
-   indirilir, sonra tam yerinden 1080x1920 H.264/AAC MP4 olarak kesilir. Başlangıç/bitiş
-   değişince eksik aralık yeniden indirilir. Kayıt Kick'ten kalkmışsa açık hata verilir.
-   Varsayılan düzen `larkcia`: 1080x1920 siyah zemin; yayıncının yüzünü ortalayan yakın
-   kırpma 1080x1310 olarak y=336'dan başlar (`focus_x` klip başına düzeltilebilir);
-   üstünde Rubik kalın, beyaz, küçük harfli, 2-5 kelimelik başlık; altyazı yok.
-   Diğer düzenler: `blur` (ortada yayın, arkada bulanık) ve `split` (üstte kamera, altta
-   oyun; kamera dikdörtgeni ayarlardan). Düzen, klip bazında değiştirilip yeniden
-   kesilebilir.
+4. **Kesme.** Klipler yayıncının kendisi tarafından dikey yapılır; bu yüzden varsayılan
+   düzen `wide`: orijinal 16:9 görüntü, en fazla 1080p, kırpma, bulanıklık ve yazı yok.
+   - Klip başına tek kaynak aralık indirilir ve saklanır: başlangıç - 30 sn ile bitiş + 30 sn
+     (kaydın sınırlarında kısalır). Aynı anda en fazla 3 indirme.
+   - Otomatik klip yeniden kodlanmadan kopyalanır (`-c copy`), başlangıç en yakın önceki
+     anahtar kareye çekilir (Kick'te 2 sn'de bir) ve gerçek başlangıç kaydedilir.
+   - Kullanıcı başlangıç/bitişi değiştirince tam yerinden kesilir (x264). Aralık payın
+     içindeyse Kick'ten yeniden indirilmez.
+   - İki indirme: "Klibi indir" (seçili aralık) ve "Paylı indir" (30 sn paylarla).
+   - Kayıt Kick'ten kalkmışsa açık hata verilir. Eski klipler açılmaya devam eder.
+   - İsteğe bağlı düzenler: `larkcia` (siyah zeminli dikey, Rubik başlık), `blur`, `split`.
 
 ## Site
 
 Türkçe, koyu tema, telefonda da düzgün.
 
 - Yayınlar: durum, ilerleme, hata, "Klip çıkar" / "Tekrar dene".
-- Klipler: dikey oynatıcı, başlık, seçilme nedeni, puan; başlangıç/bitiş düzeltme,
-  yeniden kesme, indirme, silme (onaylı).
+- Klipler: gerçek 16:9 küçük resimlerden ızgara, süre ve puan, üzerine gelince sessiz önizleme.
+- Klip düzenleyici: büyük oynatıcı, film şeritli zaman çizgisi, paylar soluk, klip aralığı
+  belirgin, sürüklenen uçlar, "Buradan başlat" / "Burada bitir", klavye, önceki/sonraki klip.
 - Ayarlar: kanal, kontrol sıklığı, model, klip süresi, düzen, kamera alanı.
 
 ## Kurallar

@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tokio::sync::{broadcast, watch, Mutex, Notify};
+use tokio::sync::{broadcast, watch, Mutex, Notify, Semaphore};
 use tracing::{error, info, warn};
 
 use crate::agy::{
@@ -23,16 +23,19 @@ use crate::disk::{ensure_disk_space_for_mode, DiskSpaceChecker, OsDiskSpaceCheck
 use crate::error::{CoreError, Result};
 use crate::gemini::{ApiKeySource, GeminiClient, RetryConfig, DEFAULT_GEMINI_BASE_URL};
 use crate::kick::{KickClient, YtDlpKickClient};
-use crate::media::{FfmpegMedia, MediaInfo};
+use crate::media::{EncodeProgressFn, FfmpegMedia, MediaInfo};
 use crate::models::{
-    Clip, ClipCandidate, ClipEdit, PipelineStep, ProgressEvent, Recording, RecordingStatus,
-    ScanResult,
+    Clip, ClipCandidate, ClipEdit, ClipLayout, PipelineStep, ProgressEvent, Recording,
+    RecordingStatus, ScanResult,
 };
 use crate::process::ToolPaths;
 use crate::settings::{validate_clip_times, validate_focus_x, AnalysisBackend, Settings};
 
-const SECTION_PADDING_SEC: f64 = 5.0;
+pub const DEFAULT_SECTION_MARGIN_SEC: f64 = 30.0;
+pub const MAX_PARALLEL_SECTION_DOWNLOADS: usize = 3;
 const SECTION_DURATION_TOLERANCE_SEC: f64 = 2.0;
+
+pub type RecutProgressFn = Box<dyn FnMut(f64, String) + Send>;
 
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
@@ -43,6 +46,7 @@ pub struct CoreConfig {
     pub api_key_source: ApiKeySource,
     pub chunk_duration_sec: f64,
     pub chunk_overlap_sec: f64,
+    pub section_margin_sec: f64,
     pub agy_min_interval: Duration,
     pub agy_outer_timeout: Duration,
     pub agy_usage_timeout: Duration,
@@ -60,6 +64,7 @@ impl CoreConfig {
             api_key_source: ApiKeySource::Env,
             chunk_duration_sec: DEFAULT_CHUNK_DURATION_SEC,
             chunk_overlap_sec: DEFAULT_CHUNK_OVERLAP_SEC,
+            section_margin_sec: DEFAULT_SECTION_MARGIN_SEC,
             agy_min_interval: DEFAULT_AGY_MIN_INTERVAL,
             agy_outer_timeout: DEFAULT_AGY_OUTER_TIMEOUT,
             agy_usage_timeout: DEFAULT_AGY_USAGE_TIMEOUT,
@@ -79,6 +84,7 @@ pub struct CoreService {
     gemini_analyzer: Arc<dyn Analyzer>,
     chunk_duration_sec: f64,
     chunk_overlap_sec: f64,
+    section_margin_sec: f64,
     job_lock: Arc<Mutex<()>>,
     recut_lock: Arc<Mutex<()>>,
     work_notify: Arc<Notify>,
@@ -139,11 +145,17 @@ impl CoreService {
         std::fs::create_dir_all(config.data_dir.join("work"))?;
         std::fs::create_dir_all(config.data_dir.join("clips"))?;
         std::fs::create_dir_all(config.data_dir.join("sections"))?;
+        std::fs::create_dir_all(config.data_dir.join("thumbs"))?;
 
         let db_path = config.data_dir.join("kicklarkcia.db");
         let db = Database::open(&db_path)?;
         let media = FfmpegMedia::new(&config.tools);
         let (progress_tx, _) = broadcast::channel(64);
+        let section_margin_sec = if config.section_margin_sec.is_finite() {
+            config.section_margin_sec.max(0.0)
+        } else {
+            DEFAULT_SECTION_MARGIN_SEC
+        };
 
         Ok(Self {
             data_dir: config.data_dir,
@@ -155,6 +167,7 @@ impl CoreService {
             gemini_analyzer,
             chunk_duration_sec: config.chunk_duration_sec,
             chunk_overlap_sec: config.chunk_overlap_sec,
+            section_margin_sec,
             job_lock: Arc::new(Mutex::new(())),
             recut_lock: Arc::new(Mutex::new(())),
             work_notify: Arc::new(Notify::new()),
@@ -162,6 +175,10 @@ impl CoreService {
             latest_progress: Arc::new(RwLock::new(None)),
             recut_nonce: Arc::new(AtomicU64::new(1)),
         })
+    }
+
+    pub fn section_margin_sec(&self) -> f64 {
+        self.section_margin_sec
     }
 
     // ---- Settings API ----
@@ -226,6 +243,257 @@ impl CoreService {
         Ok(self.section_path_for_id(clip.id))
     }
 
+    /// Returns the filesystem path of a clip thumbnail (`data/thumbs/<clip_id>.jpg`).
+    pub fn thumb_file_path(&self, clip_id: i64) -> Result<PathBuf> {
+        let clip = self
+            .db
+            .get_clip(clip_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Klip bulunamadı (id={clip_id}).")))?;
+        Ok(self.thumb_path_for_id(clip.id))
+    }
+
+    /// Returns the filesystem path of a clip filmstrip (`data/thumbs/<clip_id>_strip.jpg`).
+    pub fn strip_file_path(&self, clip_id: i64) -> Result<PathBuf> {
+        let clip = self
+            .db
+            .get_clip(clip_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Klip bulunamadı (id={clip_id}).")))?;
+        Ok(self.strip_path_for_id(clip.id))
+    }
+
+    /// Returns whether the clip currently has a stored section file covering its full margins.
+    pub fn is_clip_source_ready(&self, clip: &Clip, video_duration_sec: Option<f64>) -> bool {
+        self.is_section_covering_full_margin(clip, None, video_duration_sec)
+    }
+
+    /// Returns whether the clip currently has a stored section file covering `extra_range`
+    /// (plus `clip.start_sec..clip.end_sec`) with full margins.
+    pub fn is_section_covering_full_margin(
+        &self,
+        clip: &Clip,
+        extra_range: Option<(f64, f64)>,
+        video_duration_sec: Option<f64>,
+    ) -> bool {
+        let (Some(ss), Some(se)) = (clip.section_start_sec, clip.section_end_sec) else {
+            return false;
+        };
+        if !self.section_path_for_id(clip.id).exists() {
+            return false;
+        }
+        let (exp_start, exp_end) = compute_prepare_section_range(
+            clip.start_sec,
+            clip.end_sec,
+            extra_range,
+            video_duration_sec,
+            self.section_margin_sec,
+        );
+        let tol = section_margin_tolerance(self.section_margin_sec);
+        ss <= exp_start + tol && se >= exp_end - tol
+    }
+
+    /// Lazily generates `data/thumbs/<clip_id>.jpg` if missing and returns its path.
+    pub async fn ensure_clip_thumbnail(&self, clip_id: i64) -> Result<PathBuf> {
+        let clip = self
+            .db
+            .get_clip(clip_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Klip bulunamadı (id={clip_id}).")))?;
+        let thumb_path = self.thumb_path_for_id(clip.id);
+        if thumb_path.exists() {
+            return Ok(thumb_path);
+        }
+
+        let section_path = self.section_path_for_id(clip.id);
+        if section_path.exists() {
+            if let Some(sec_start) = clip.section_start_sec {
+                let sec_info = self.media.probe(&section_path).await?;
+                self.generate_thumb_from_section(
+                    clip.id,
+                    clip.start_sec,
+                    clip.end_sec,
+                    sec_start,
+                    &section_path,
+                    sec_info.duration_sec,
+                )
+                .await?;
+                return Ok(thumb_path);
+            }
+        }
+
+        let clip_path = self.clip_path_for_id(clip.id);
+        if clip_path.exists() {
+            let clip_info = self.media.probe(&clip_path).await?;
+            let offset =
+                (clip_info.duration_sec * 0.4).clamp(0.0, (clip_info.duration_sec - 0.05).max(0.0));
+            self.media
+                .generate_thumbnail(&clip_path, offset, &thumb_path)
+                .await?;
+            return Ok(thumb_path);
+        }
+
+        Err(CoreError::NotFound(
+            "Klip küçük resmi oluşturulamadı: video dosyası bulunamadı.".to_string(),
+        ))
+    }
+
+    /// Lazily generates `data/thumbs/<clip_id>_strip.jpg` if missing and returns its path.
+    pub async fn ensure_clip_filmstrip(&self, clip_id: i64) -> Result<PathBuf> {
+        let clip = self
+            .db
+            .get_clip(clip_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Klip bulunamadı (id={clip_id}).")))?;
+        let strip_path = self.strip_path_for_id(clip.id);
+        if strip_path.exists() {
+            return Ok(strip_path);
+        }
+
+        let section_path = self.section_path_for_id(clip.id);
+        if section_path.exists() {
+            let sec_info = self.media.probe(&section_path).await?;
+            self.media
+                .generate_filmstrip(&section_path, sec_info.duration_sec, &strip_path)
+                .await?;
+            return Ok(strip_path);
+        }
+
+        let clip_path = self.clip_path_for_id(clip.id);
+        if clip_path.exists() {
+            let clip_info = self.media.probe(&clip_path).await?;
+            self.media
+                .generate_filmstrip(&clip_path, clip_info.duration_sec, &strip_path)
+                .await?;
+            return Ok(strip_path);
+        }
+
+        Err(CoreError::NotFound(
+            "Film şeridi oluşturulamadı: video dosyası bulunamadı.".to_string(),
+        ))
+    }
+
+    /// Ensures a stored section covering full margins (and any optional requested range)
+    /// exists for `clip_id`. Leaves `clip.start_sec`, `clip.end_sec`, `clip.title`,
+    /// `clip.layout`, `clip.focus_x`, and `data/clips/<clip_id>.mp4` completely untouched.
+    pub async fn prepare_clip_source(
+        &self,
+        clip_id: i64,
+        extra_range: Option<(f64, f64)>,
+        mut on_progress: Option<RecutProgressFn>,
+    ) -> Result<Clip> {
+        let clip = self
+            .db
+            .get_clip(clip_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Klip bulunamadı (id={clip_id}).")))?;
+        let recording = self.db.get_recording(clip.recording_id)?.ok_or_else(|| {
+            CoreError::NotFound(format!("Kayıt bulunamadı (id={}).", clip.recording_id))
+        })?;
+
+        let video_duration = self.resolve_video_duration(&recording).await;
+
+        if let Some((req_start, req_end)) = extra_range {
+            if let Some(dur) = video_duration {
+                validate_clip_times(req_start, req_end, dur)?;
+            } else {
+                validate_clip_times_without_upper_bound(req_start, req_end)?;
+            }
+        }
+
+        if self.is_section_covering_full_margin(&clip, extra_range, video_duration) {
+            if let Some(cb) = on_progress.as_mut() {
+                cb(100.0, "Kaynak hazır".to_string());
+            }
+            let _ = self.ensure_clip_thumbnail(clip.id).await;
+            let _ = self.ensure_clip_filmstrip(clip.id).await;
+            return Ok(clip);
+        }
+
+        let (sec_start, sec_end) = compute_prepare_section_range(
+            clip.start_sec,
+            clip.end_sec,
+            extra_range,
+            video_duration,
+            self.section_margin_sec,
+        );
+
+        let margin_display = self.section_margin_sec.round() as u64;
+        if let Some(cb) = on_progress.as_mut() {
+            cb(
+                15.0,
+                format!("{margin_display} saniyelik paylar getiriliyor"),
+            );
+        }
+
+        let settings = self.db.get_settings()?;
+        let source_video_path = self.video_path_for_id(recording.id);
+        let (tmp_section_path, sec_info) =
+            if settings.full_hd_download && source_video_path.exists() {
+                let work_dir = self.work_dir_for_id(recording.id);
+                tokio::fs::create_dir_all(&work_dir).await?;
+                let nonce = self.recut_nonce.fetch_add(1, Ordering::Relaxed);
+                let tmp = work_dir.join(format!("prepare_{clip_id}_{nonce}.tmp.mp4"));
+                self.media
+                    .slice_section_faststart(
+                        &source_video_path,
+                        &tmp,
+                        sec_start,
+                        (sec_end - sec_start).max(0.5),
+                    )
+                    .await?;
+                let info = self.media.probe(&tmp).await?;
+                (tmp, info)
+            } else {
+                self.fetch_and_verify_section(&recording, clip.id, sec_start, sec_end)
+                    .await?
+            };
+
+        if let Some(cb) = on_progress.as_mut() {
+            cb(75.0, "Film şeridi ve küçük resim hazırlanıyor".to_string());
+        }
+
+        // Acquire recut_lock only for swapping the section file + updating section columns + thumbs.
+        let _guard = self.recut_lock.lock().await;
+        let Some(latest_clip) = self.db.get_clip(clip_id)? else {
+            let _ = remove_file_if_exists(&tmp_section_path).await;
+            return Err(CoreError::NotFound(format!(
+                "Klip bulunamadı (id={clip_id})."
+            )));
+        };
+
+        let section_path = self.section_path_for_id(clip.id);
+        if let Some(parent) = section_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::rename(&tmp_section_path, &section_path).await?;
+
+        let updated = self
+            .db
+            .update_clip_section_only(clip.id, sec_start, sec_end)?;
+
+        // Regenerate strip and thumb from the new wider section.
+        if let Err(err) = self
+            .generate_strip_from_section(clip.id, &section_path, sec_info.duration_sec)
+            .await
+        {
+            warn!(clip_id, error = %err, "Hazırlanan bölüm için film şeridi oluşturulamadı");
+        }
+        if let Err(err) = self
+            .generate_thumb_from_section(
+                clip.id,
+                latest_clip.start_sec,
+                latest_clip.end_sec,
+                sec_start,
+                &section_path,
+                sec_info.duration_sec,
+            )
+            .await
+        {
+            warn!(clip_id, error = %err, "Hazırlanan bölüm için küçük resim oluşturulamadı");
+        }
+
+        if let Some(cb) = on_progress.as_mut() {
+            cb(100.0, "Kaynak hazır".to_string());
+        }
+        Ok(updated)
+    }
+
     /// Returns the filesystem path of a source recording, derived strictly from its numeric DB ID.
     pub fn recording_file_path(&self, recording_id: i64) -> Result<PathBuf> {
         let rec = self
@@ -239,6 +507,17 @@ impl CoreService {
     /// full 1080p source (when `full_hd_download` is enabled), encodes into a temp file
     /// (keeping the existing clip playable while encoding), then atomically replaces it.
     pub async fn edit_and_recut_clip(&self, clip_id: i64, edit: ClipEdit) -> Result<Clip> {
+        self.edit_and_recut_clip_with_progress(clip_id, edit, None)
+            .await
+    }
+
+    /// Same as `edit_and_recut_clip`, with optional real-time progress reporting.
+    pub async fn edit_and_recut_clip_with_progress(
+        &self,
+        clip_id: i64,
+        edit: ClipEdit,
+        mut on_progress: Option<RecutProgressFn>,
+    ) -> Result<Clip> {
         let _guard = self.recut_lock.lock().await;
 
         let clip = self
@@ -268,6 +547,36 @@ impl CoreService {
 
         let settings = self.db.get_settings()?;
         let final_path = self.clip_path_for_id(clip.id);
+
+        let video_duration = self.resolve_video_duration(&recording).await;
+        if let Some(dur) = video_duration {
+            validate_clip_times(edit.start_sec, edit.end_sec, dur)?;
+        } else {
+            validate_clip_times_without_upper_bound(edit.start_sec, edit.end_sec)?;
+        }
+
+        // If only the title changed (and layout does not render the title into the video),
+        // update the DB metadata only and leave the video file completely untouched.
+        let times_unchanged = (edit.start_sec - clip.start_sec).abs() <= 1e-3
+            && (edit.end_sec - clip.end_sec).abs() <= 1e-3;
+        let layout_unchanged = edit.layout == clip.layout;
+        let focus_unchanged =
+            edit.layout != ClipLayout::Larkcia || (edit.focus_x - clip.focus_x).abs() <= 1e-6;
+        let title_affects_video =
+            edit.layout == ClipLayout::Larkcia && effective_title != clip.title;
+
+        if times_unchanged
+            && layout_unchanged
+            && focus_unchanged
+            && !title_affects_video
+            && final_path.exists()
+        {
+            if let Some(cb) = on_progress.as_mut() {
+                cb(100.0, "Başlık kaydedildi".to_string());
+            }
+            return self.db.update_clip_title_only(clip.id, effective_title);
+        }
+
         let nonce = self.recut_nonce.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self
             .data_dir
@@ -285,8 +594,9 @@ impl CoreService {
             let info = self.media.probe(&source_path).await?;
             validate_clip_times(edit.start_sec, edit.end_sec, info.duration_sec)?;
 
+            let encode_cb = wrap_encode_progress(on_progress.take(), 0.0, 95.0);
             self.media
-                .cut_clip(
+                .cut_clip_with_progress(
                     &source_path,
                     &info,
                     &tmp_path,
@@ -297,8 +607,71 @@ impl CoreService {
                     settings.camera_rect,
                     edit.focus_x,
                     effective_title,
+                    encode_cb,
                 )
                 .await?;
+
+            // Keep local padded section & thumbs in sync if section is missing or doesn't cover the new range.
+            let section_path = self.section_path_for_id(clip.id);
+            let reused = self
+                .try_reuse_existing_section(&clip, &section_path, edit.start_sec, edit.end_sec)
+                .await;
+            let section_range_update = if let Some((sec_info, sec_start)) = reused {
+                if !times_unchanged || !self.thumb_path_for_id(clip.id).exists() {
+                    let _ = self
+                        .generate_thumb_from_section(
+                            clip.id,
+                            edit.start_sec,
+                            edit.end_sec,
+                            sec_start,
+                            &section_path,
+                            sec_info.duration_sec,
+                        )
+                        .await;
+                }
+                None
+            } else {
+                let (sec_start, sec_end) = compute_padded_section_range(
+                    edit.start_sec,
+                    edit.end_sec,
+                    Some(info.duration_sec),
+                    self.section_margin_sec,
+                );
+                if self
+                    .media
+                    .slice_section_faststart(
+                        &source_path,
+                        &section_path,
+                        sec_start,
+                        (sec_end - sec_start).max(0.5),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    if let Ok(sec_info) = self.media.probe(&section_path).await {
+                        let _ = self
+                            .generate_strip_from_section(
+                                clip.id,
+                                &section_path,
+                                sec_info.duration_sec,
+                            )
+                            .await;
+                        let _ = self
+                            .generate_thumb_from_section(
+                                clip.id,
+                                edit.start_sec,
+                                edit.end_sec,
+                                sec_start,
+                                &section_path,
+                                sec_info.duration_sec,
+                            )
+                            .await;
+                    }
+                    Some((sec_start, sec_end))
+                } else {
+                    None
+                }
+            };
 
             return self.db.update_clip_after_recut(
                 clip.id,
@@ -307,34 +680,12 @@ impl CoreService {
                 edit.layout,
                 edit.focus_x,
                 clean_title.as_deref(),
-                None,
+                section_range_update,
             );
         }
 
-        // Default mode: reuse stored 1080p section if it covers the new range (or if times are unchanged),
-        // else fetch new range.
-        let video_duration = match recording.duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
-            Some(d) => Some(d),
-            None => {
-                let source_path = self.video_path_for_id(clip.recording_id);
-                if source_path.exists() {
-                    self.media
-                        .probe(&source_path)
-                        .await
-                        .ok()
-                        .map(|i| i.duration_sec)
-                } else {
-                    None
-                }
-            }
-        };
-
-        if let Some(dur) = video_duration {
-            validate_clip_times(edit.start_sec, edit.end_sec, dur)?;
-        } else {
-            validate_clip_times_without_upper_bound(edit.start_sec, edit.end_sec)?;
-        }
-
+        // Default mode: reuse stored 1080p section if it covers the new range (never downloads
+        // again when the range is inside the stored section), else fetch a new padded section.
         let section_path = self.section_path_for_id(clip.id);
         let reused_section = self
             .try_reuse_existing_section(&clip, &section_path, edit.start_sec, edit.end_sec)
@@ -347,8 +698,9 @@ impl CoreService {
                 sec_start,
                 sec_info.duration_sec,
             );
+            let encode_cb = wrap_encode_progress(on_progress.take(), 0.0, 95.0);
             self.media
-                .cut_clip(
+                .cut_clip_with_progress(
                     &section_path,
                     &sec_info,
                     &tmp_path,
@@ -359,8 +711,25 @@ impl CoreService {
                     settings.camera_rect,
                     edit.focus_x,
                     effective_title,
+                    encode_cb,
                 )
                 .await?;
+
+            if !times_unchanged || !self.thumb_path_for_id(clip.id).exists() {
+                if let Err(err) = self
+                    .generate_thumb_from_section(
+                        clip.id,
+                        edit.start_sec,
+                        edit.end_sec,
+                        sec_start,
+                        &section_path,
+                        sec_info.duration_sec,
+                    )
+                    .await
+                {
+                    warn!(clip_id, error = %err, "Yeniden kesim sonrası küçük resim oluşturulamadı");
+                }
+            }
 
             return self.db.update_clip_after_recut(
                 clip.id,
@@ -375,8 +744,15 @@ impl CoreService {
 
         // Fetch a new padded section into data/work/... temp, cut into tmp clip first (old clip stays playable),
         // then atomically replace both the section file and clip file.
-        let (sec_start, sec_end) =
-            compute_padded_section_range(edit.start_sec, edit.end_sec, video_duration);
+        if let Some(cb) = on_progress.as_mut() {
+            cb(5.0, "Yeni bölüm indiriliyor".to_string());
+        }
+        let (sec_start, sec_end) = compute_padded_section_range(
+            edit.start_sec,
+            edit.end_sec,
+            video_duration,
+            self.section_margin_sec,
+        );
         let (tmp_section_path, sec_info) = self
             .fetch_and_verify_section(&recording, clip.id, sec_start, sec_end)
             .await?;
@@ -388,9 +764,10 @@ impl CoreService {
             sec_info.duration_sec,
         );
 
+        let encode_cb = wrap_encode_progress(on_progress.take(), 30.0, 95.0);
         let cut_res = self
             .media
-            .cut_clip(
+            .cut_clip_with_progress(
                 &tmp_section_path,
                 &sec_info,
                 &tmp_path,
@@ -401,6 +778,7 @@ impl CoreService {
                 settings.camera_rect,
                 edit.focus_x,
                 effective_title,
+                encode_cb,
             )
             .await;
 
@@ -413,6 +791,27 @@ impl CoreService {
             tokio::fs::create_dir_all(parent).await?;
         }
         tokio::fs::rename(&tmp_section_path, &section_path).await?;
+
+        // Section changed -> regenerate both strip and thumb.
+        if let Err(err) = self
+            .generate_strip_from_section(clip.id, &section_path, sec_info.duration_sec)
+            .await
+        {
+            warn!(clip_id, error = %err, "Yeni bölüm için film şeridi oluşturulamadı");
+        }
+        if let Err(err) = self
+            .generate_thumb_from_section(
+                clip.id,
+                edit.start_sec,
+                edit.end_sec,
+                sec_start,
+                &section_path,
+                sec_info.duration_sec,
+            )
+            .await
+        {
+            warn!(clip_id, error = %err, "Yeni bölüm için küçük resim oluşturulamadı");
+        }
 
         self.db.update_clip_after_recut(
             clip.id,
@@ -440,6 +839,12 @@ impl CoreService {
 
         let section_path = self.section_path_for_id(clip_id);
         remove_file_if_exists(&section_path).await?;
+
+        let thumb_path = self.thumb_path_for_id(clip_id);
+        remove_file_if_exists(&thumb_path).await?;
+
+        let strip_path = self.strip_path_for_id(clip_id);
+        remove_file_if_exists(&strip_path).await?;
 
         Ok(())
     }
@@ -932,19 +1337,20 @@ impl CoreService {
             .map(|c| c.id)
             .collect();
         let total = clip_ids.len();
-        let mut pending_prefetch: Option<PendingPrefetch> = None;
+
+        let download_sem = Arc::new(Semaphore::new(MAX_PARALLEL_SECTION_DOWNLOADS));
+        let mut prefetch_pool = if full_hd_source.is_none() {
+            self.spawn_section_prefetches(&latest_rec, &clip_ids, download_sem.clone())
+        } else {
+            PrefetchPool::default()
+        };
 
         for (idx, &clip_id) in clip_ids.iter().enumerate() {
             // Await prefetch for this clip before acquiring recut_lock so concurrent
             // delete/edit operations are never blocked behind a background download.
-            let prefetched_for_this = if pending_prefetch
-                .as_ref()
-                .is_some_and(|p| p.clip_id == clip_id)
-            {
-                let pending = pending_prefetch.take().unwrap();
-                Some(pending.await_result().await?)
-            } else {
-                None
+            let prefetched_for_this = match prefetch_pool.take(clip_id) {
+                Some(pending) => Some(pending.await_result().await?),
+                None => None,
             };
 
             // Take recut_lock per clip and re-read from DB so concurrent edits/deletes are never overwritten.
@@ -979,20 +1385,100 @@ impl CoreService {
 
             if let Some((ref source_path, ref source_info)) = full_hd_source {
                 cleanup_prefetched_temp(prefetched_for_this).await;
-                self.media
-                    .cut_clip(
+
+                // Slice a padded faststart section locally so /source, /thumb, /strip, and "Paylı indir" work.
+                let section_path = self.section_path_for_id(clip.id);
+                let (sec_start, sec_end) = compute_padded_section_range(
+                    clip.start_sec,
+                    clip.end_sec,
+                    Some(source_info.duration_sec),
+                    self.section_margin_sec,
+                );
+                let sec_info = match self
+                    .media
+                    .slice_section_faststart(
                         source_path,
-                        source_info,
-                        &tmp_path,
-                        &final_path,
-                        clip.start_sec,
-                        clip.end_sec,
-                        clip.layout,
-                        settings.camera_rect,
-                        clip.focus_x,
-                        &clip.title,
+                        &section_path,
+                        sec_start,
+                        (sec_end - sec_start).max(0.5),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(()) => {
+                        self.db.update_clip_section(clip.id, sec_start, sec_end)?;
+                        self.media.probe(&section_path).await.ok()
+                    }
+                    Err(err) => {
+                        warn!(clip_id = clip.id, error = %err, "Yerel paylı bölüm kesilemedi");
+                        None
+                    }
+                };
+
+                let (cut_source, cut_info, cut_rel_start, cut_rel_end, cut_base_start) =
+                    if let Some(ref si) = sec_info {
+                        let (rs, re) = compute_section_offsets(
+                            clip.start_sec,
+                            clip.end_sec,
+                            sec_start,
+                            si.duration_sec,
+                        );
+                        (section_path.as_path(), si, rs, re, sec_start)
+                    } else {
+                        (
+                            source_path.as_path(),
+                            source_info,
+                            clip.start_sec,
+                            clip.end_sec,
+                            0.0,
+                        )
+                    };
+
+                let real_clip_start = if clip.layout == ClipLayout::Wide {
+                    let actual_rel = self
+                        .media
+                        .cut_wide_auto(
+                            cut_source,
+                            cut_info,
+                            &tmp_path,
+                            &final_path,
+                            cut_rel_start,
+                            cut_rel_end,
+                        )
+                        .await?;
+                    let real_start =
+                        (cut_base_start + actual_rel).clamp(0.0, (clip.end_sec - 0.1).max(0.0));
+                    self.db.mark_clip_cut_done_with_start(clip.id, real_start)?;
+                    real_start
+                } else {
+                    self.media
+                        .cut_clip(
+                            cut_source,
+                            cut_info,
+                            &tmp_path,
+                            &final_path,
+                            cut_rel_start,
+                            cut_rel_end,
+                            clip.layout,
+                            settings.camera_rect,
+                            clip.focus_x,
+                            &clip.title,
+                        )
+                        .await?;
+                    self.db.mark_clip_cut_done(clip.id)?;
+                    clip.start_sec
+                };
+
+                if let Some(ref si) = sec_info {
+                    self.generate_thumbs_best_effort(
+                        clip.id,
+                        real_clip_start,
+                        clip.end_sec,
+                        sec_start,
+                        &section_path,
+                        si.duration_sec,
+                    )
+                    .await;
+                }
             } else {
                 let section_path = self.section_path_for_id(clip.id);
                 let (sec_info, sec_start) = match self
@@ -1025,9 +1511,7 @@ impl CoreService {
                                     }
                                 }
                                 Err(err) => {
-                                    if let Some(p) = pending_prefetch.take() {
-                                        p.abort_and_wait().await;
-                                    }
+                                    prefetch_pool.abort_all().await;
                                     return Err(err);
                                 }
                             },
@@ -1037,23 +1521,31 @@ impl CoreService {
                         let (tmp_section, sec_info, sec_start, sec_end) = match usable_prefetched {
                             Some(ready) => ready,
                             None => {
-                                // Enforce strictly at most one download at a time.
-                                if let Some(p) = pending_prefetch.take() {
-                                    p.abort_and_wait().await;
-                                }
+                                let _permit =
+                                    download_sem.clone().acquire_owned().await.map_err(|_| {
+                                        CoreError::Internal("İndirme semaforu kapandı.".to_string())
+                                    })?;
                                 let (sec_start, sec_end) = compute_padded_section_range(
                                     clip.start_sec,
                                     clip.end_sec,
                                     latest_rec.duration_sec,
+                                    self.section_margin_sec,
                                 );
-                                let (tmp_section, sec_info) = self
+                                let res = self
                                     .fetch_and_verify_section(
                                         &latest_rec,
                                         clip.id,
                                         sec_start,
                                         sec_end,
                                     )
-                                    .await?;
+                                    .await;
+                                let (tmp_section, sec_info) = match res {
+                                    Ok(v) => v,
+                                    Err(err) => {
+                                        prefetch_pool.abort_all().await;
+                                        return Err(err);
+                                    }
+                                };
                                 (tmp_section, sec_info, sec_start, sec_end)
                             }
                         };
@@ -1067,13 +1559,6 @@ impl CoreService {
                     }
                 };
 
-                // Start prefetching the next clip's section while this clip is being encoded
-                // (at most one download and one encode at a time).
-                if pending_prefetch.is_none() {
-                    pending_prefetch =
-                        self.spawn_next_section_prefetch(&latest_rec, &clip_ids[idx + 1..]);
-                }
-
                 let (rel_start, rel_end) = compute_section_offsets(
                     clip.start_sec,
                     clip.end_sec,
@@ -1081,35 +1566,73 @@ impl CoreService {
                     sec_info.duration_sec,
                 );
 
-                let cut_res = self
-                    .media
-                    .cut_clip(
-                        &section_path,
-                        &sec_info,
-                        &tmp_path,
-                        &final_path,
-                        rel_start,
-                        rel_end,
-                        clip.layout,
-                        settings.camera_rect,
-                        clip.focus_x,
-                        &clip.title,
-                    )
-                    .await;
-                if let Err(err) = cut_res {
-                    if let Some(p) = pending_prefetch.take() {
-                        p.abort_and_wait().await;
+                let cut_res: Result<f64> = if clip.layout == ClipLayout::Wide {
+                    match self
+                        .media
+                        .cut_wide_auto(
+                            &section_path,
+                            &sec_info,
+                            &tmp_path,
+                            &final_path,
+                            rel_start,
+                            rel_end,
+                        )
+                        .await
+                    {
+                        Ok(actual_rel_start) => {
+                            let real_start = (sec_start + actual_rel_start)
+                                .clamp(0.0, (clip.end_sec - 0.1).max(0.0));
+                            self.db.mark_clip_cut_done_with_start(clip.id, real_start)?;
+                            Ok(real_start)
+                        }
+                        Err(err) => Err(err),
                     }
-                    return Err(err);
-                }
+                } else {
+                    match self
+                        .media
+                        .cut_clip(
+                            &section_path,
+                            &sec_info,
+                            &tmp_path,
+                            &final_path,
+                            rel_start,
+                            rel_end,
+                            clip.layout,
+                            settings.camera_rect,
+                            clip.focus_x,
+                            &clip.title,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            self.db.mark_clip_cut_done(clip.id)?;
+                            Ok(clip.start_sec)
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+
+                let real_clip_start = match cut_res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        prefetch_pool.abort_all().await;
+                        return Err(err);
+                    }
+                };
+
+                self.generate_thumbs_best_effort(
+                    clip.id,
+                    real_clip_start,
+                    clip.end_sec,
+                    sec_start,
+                    &section_path,
+                    sec_info.duration_sec,
+                )
+                .await;
             }
-
-            self.db.mark_clip_cut_done(clip.id)?;
         }
 
-        if let Some(p) = pending_prefetch.take() {
-            p.abort_and_wait().await;
-        }
+        prefetch_pool.abort_all().await;
 
         self.cleanup_work_dir(recording.id).await;
         let remaining_count = self.db.list_clips(Some(recording.id))?.len();
@@ -1119,33 +1642,32 @@ impl CoreService {
         Ok(())
     }
 
-    fn spawn_next_section_prefetch(
+    fn spawn_section_prefetches(
         &self,
         recording: &Recording,
-        remaining_clip_ids: &[i64],
-    ) -> Option<PendingPrefetch> {
-        for &next_id in remaining_clip_ids {
-            let Ok(Some(next_clip)) = self.db.get_clip(next_id) else {
+        clip_ids: &[i64],
+        semaphore: Arc<Semaphore>,
+    ) -> PrefetchPool {
+        let mut pool = PrefetchPool::default();
+        for &clip_id in clip_ids {
+            let Ok(Some(clip)) = self.db.get_clip(clip_id) else {
                 continue;
             };
-            if next_clip.cut_done && self.clip_path_for_id(next_clip.id).exists() {
+            if clip.cut_done && self.clip_path_for_id(clip.id).exists() {
                 continue;
             }
-            // If the clip already appears to have a stored section covering its range, skip prefetching it.
-            let next_sec_path = self.section_path_for_id(next_clip.id);
-            if let (Some(ss), Some(se)) = (next_clip.section_start_sec, next_clip.section_end_sec) {
-                if next_sec_path.exists()
-                    && next_clip.start_sec + 1e-3 >= ss
-                    && next_clip.end_sec <= se + 1e-3
-                {
+            let sec_path = self.section_path_for_id(clip.id);
+            if let (Some(ss), Some(se)) = (clip.section_start_sec, clip.section_end_sec) {
+                if sec_path.exists() && clip.start_sec + 1e-3 >= ss && clip.end_sec <= se + 1e-3 {
                     continue;
                 }
             }
 
             let (sec_start, sec_end) = compute_padded_section_range(
-                next_clip.start_sec,
-                next_clip.end_sec,
+                clip.start_sec,
+                clip.end_sec,
                 recording.duration_sec,
+                self.section_margin_sec,
             );
             let kick = self.kick.clone();
             let media = self.media.clone();
@@ -1153,9 +1675,21 @@ impl CoreService {
             let recut_nonce = self.recut_nonce.clone();
             let channel = recording.channel.clone();
             let kick_id = recording.kick_id.clone();
-            let target_clip_id = next_clip.id;
+            let sem = semaphore.clone();
 
             let handle = tokio::spawn(async move {
+                let _permit = match sem.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return PrefetchedSection {
+                            sec_start,
+                            sec_end,
+                            result: Err(CoreError::Internal(
+                                "İndirme semaforu kapandı.".to_string(),
+                            )),
+                        };
+                    }
+                };
                 let result = fetch_and_verify_section_inner(
                     &*kick,
                     &media,
@@ -1163,7 +1697,7 @@ impl CoreService {
                     &recut_nonce,
                     &channel,
                     &kick_id,
-                    target_clip_id,
+                    clip_id,
                     sec_start,
                     sec_end,
                 )
@@ -1175,12 +1709,91 @@ impl CoreService {
                 }
             });
 
-            return Some(PendingPrefetch {
-                clip_id: target_clip_id,
-                handle: Some(handle),
-            });
+            pool.insert(
+                clip_id,
+                PendingPrefetch {
+                    handle: Some(handle),
+                },
+            );
         }
-        None
+        pool
+    }
+
+    async fn resolve_video_duration(&self, recording: &Recording) -> Option<f64> {
+        match recording.duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
+            Some(d) => Some(d),
+            None => {
+                let source_path = self.video_path_for_id(recording.id);
+                if source_path.exists() {
+                    self.media
+                        .probe(&source_path)
+                        .await
+                        .ok()
+                        .map(|i| i.duration_sec)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    async fn generate_thumbs_best_effort(
+        &self,
+        clip_id: i64,
+        clip_start: f64,
+        clip_end: f64,
+        sec_start: f64,
+        section_path: &Path,
+        sec_duration: f64,
+    ) {
+        if let Err(err) = self
+            .generate_thumb_from_section(
+                clip_id,
+                clip_start,
+                clip_end,
+                sec_start,
+                section_path,
+                sec_duration,
+            )
+            .await
+        {
+            warn!(clip_id, error = %err, "Klip küçük resmi oluşturulamadı");
+        }
+        if let Err(err) = self
+            .generate_strip_from_section(clip_id, section_path, sec_duration)
+            .await
+        {
+            warn!(clip_id, error = %err, "Klip film şeridi oluşturulamadı");
+        }
+    }
+
+    async fn generate_thumb_from_section(
+        &self,
+        clip_id: i64,
+        clip_start: f64,
+        clip_end: f64,
+        sec_start: f64,
+        section_path: &Path,
+        sec_duration: f64,
+    ) -> Result<()> {
+        let clip_40_abs = clip_start + 0.4 * (clip_end - clip_start).max(0.0);
+        let offset = (clip_40_abs - sec_start).clamp(0.0, (sec_duration - 0.05).max(0.0));
+        let thumb_path = self.thumb_path_for_id(clip_id);
+        self.media
+            .generate_thumbnail(section_path, offset, &thumb_path)
+            .await
+    }
+
+    async fn generate_strip_from_section(
+        &self,
+        clip_id: i64,
+        section_path: &Path,
+        sec_duration: f64,
+    ) -> Result<()> {
+        let strip_path = self.strip_path_for_id(clip_id);
+        self.media
+            .generate_filmstrip(section_path, sec_duration, &strip_path)
+            .await
     }
 
     async fn try_reuse_existing_section(
@@ -1209,8 +1822,9 @@ impl CoreService {
         Some((info, sec_start))
     }
 
-    /// Fetches a 1080p section into `data/work/...` temp file and verifies its duration
-    /// is within 2 s of the requested range. On mismatch, refetches once then returns error.
+    /// Fetches a 1080p section into `data/work/...` temp file, verifies its duration
+    /// is within 2 s of the requested range, and remuxes with `-c copy -movflags +faststart`.
+    /// On mismatch, refetches once then returns error.
     async fn fetch_and_verify_section(
         &self,
         recording: &Recording,
@@ -1308,6 +1922,16 @@ impl CoreService {
             .join("sections")
             .join(format!("{clip_id}.mp4"))
     }
+
+    fn thumb_path_for_id(&self, clip_id: i64) -> PathBuf {
+        self.data_dir.join("thumbs").join(format!("{clip_id}.jpg"))
+    }
+
+    fn strip_path_for_id(&self, clip_id: i64) -> PathBuf {
+        self.data_dir
+            .join("thumbs")
+            .join(format!("{clip_id}_strip.jpg"))
+    }
 }
 
 struct PrefetchedSection {
@@ -1317,7 +1941,6 @@ struct PrefetchedSection {
 }
 
 struct PendingPrefetch {
-    clip_id: i64,
     handle: Option<tokio::task::JoinHandle<PrefetchedSection>>,
 }
 
@@ -1337,7 +1960,9 @@ impl PendingPrefetch {
     async fn abort_and_wait(mut self) {
         if let Some(handle) = self.handle.take() {
             handle.abort();
-            let _ = handle.await;
+            if let Ok(prefetched) = handle.await {
+                cleanup_prefetched_temp(Some(prefetched)).await;
+            }
         }
     }
 }
@@ -1350,6 +1975,28 @@ impl Drop for PendingPrefetch {
     }
 }
 
+#[derive(Default)]
+struct PrefetchPool {
+    tasks: HashMap<i64, PendingPrefetch>,
+}
+
+impl PrefetchPool {
+    fn insert(&mut self, clip_id: i64, task: PendingPrefetch) {
+        self.tasks.insert(clip_id, task);
+    }
+
+    fn take(&mut self, clip_id: i64) -> Option<PendingPrefetch> {
+        self.tasks.remove(&clip_id)
+    }
+
+    async fn abort_all(&mut self) {
+        let drained: Vec<PendingPrefetch> = self.tasks.drain().map(|(_, t)| t).collect();
+        for task in drained {
+            task.abort_and_wait().await;
+        }
+    }
+}
+
 async fn cleanup_prefetched_temp(prefetched: Option<PrefetchedSection>) {
     if let Some(PrefetchedSection {
         result: Ok((tmp_path, _)),
@@ -1358,6 +2005,20 @@ async fn cleanup_prefetched_temp(prefetched: Option<PrefetchedSection>) {
     {
         let _ = remove_file_if_exists(&tmp_path).await;
     }
+}
+
+fn wrap_encode_progress(
+    on_progress: Option<RecutProgressFn>,
+    base_pct: f64,
+    max_pct: f64,
+) -> Option<EncodeProgressFn> {
+    let mut cb = on_progress?;
+    let span = (max_pct - base_pct).max(0.0);
+    Some(Box::new(move |encode_pct: f64| {
+        let mapped = (base_pct + (encode_pct.clamp(0.0, 100.0) / 100.0) * span).clamp(0.0, 100.0);
+        let rounded = mapped.round() as u64;
+        cb(mapped, format!("Klip yeniden kesiliyor (%{rounded})"));
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1377,12 +2038,12 @@ async fn fetch_and_verify_section_inner(
 
     for attempt in 0..=1 {
         let nonce = recut_nonce.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = work_dir.join(format!("section_{clip_id}_{nonce}.tmp.mp4"));
+        let raw_tmp_path = work_dir.join(format!("section_{clip_id}_{nonce}.raw.mp4"));
 
-        kick.download_section(channel, kick_id, section_start, section_end, &tmp_path)
+        kick.download_section(channel, kick_id, section_start, section_end, &raw_tmp_path)
             .await?;
 
-        if !tmp_path.exists() {
+        if !raw_tmp_path.exists() {
             if attempt == 0 {
                 warn!(clip_id, "Bölüm dosyası oluşmadı, tekrar indiriliyor");
                 continue;
@@ -1392,10 +2053,10 @@ async fn fetch_and_verify_section_inner(
             ));
         }
 
-        let info = match media.probe(&tmp_path).await {
+        let info = match media.probe(&raw_tmp_path).await {
             Ok(info) => info,
             Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
+                let _ = tokio::fs::remove_file(&raw_tmp_path).await;
                 if attempt == 0 {
                     warn!(clip_id, error = %err, "Bölüm okunamadı, tekrar indiriliyor");
                     continue;
@@ -1406,10 +2067,27 @@ async fn fetch_and_verify_section_inner(
 
         let diff = (info.duration_sec - expected_dur).abs();
         if diff <= SECTION_DURATION_TOLERANCE_SEC {
-            return Ok((tmp_path, info));
+            // Remux with -c copy -movflags +faststart so browser seeking is instant.
+            let faststart_path = work_dir.join(format!("section_{clip_id}_{nonce}.fast.mp4"));
+            match media.remux_faststart(&raw_tmp_path, &faststart_path).await {
+                Ok(()) => {
+                    let _ = tokio::fs::remove_file(&raw_tmp_path).await;
+                    let final_info = media.probe(&faststart_path).await.unwrap_or(info);
+                    return Ok((faststart_path, final_info));
+                }
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&faststart_path).await;
+                    let _ = tokio::fs::remove_file(&raw_tmp_path).await;
+                    if attempt == 0 {
+                        warn!(clip_id, error = %err, "Bölüm faststart remux başarısız, tekrar indiriliyor");
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
         }
 
-        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let _ = tokio::fs::remove_file(&raw_tmp_path).await;
         if attempt == 0 {
             warn!(
                 clip_id,
@@ -1431,18 +2109,42 @@ async fn fetch_and_verify_section_inner(
     ))
 }
 
-fn compute_padded_section_range(
+pub fn compute_padded_section_range(
     clip_start: f64,
     clip_end: f64,
     video_duration_sec: Option<f64>,
+    margin_sec: f64,
 ) -> (f64, f64) {
-    let start = (clip_start - SECTION_PADDING_SEC).max(0.0);
-    let raw_end = clip_end + SECTION_PADDING_SEC;
+    let margin = if margin_sec.is_finite() {
+        margin_sec.max(0.0)
+    } else {
+        DEFAULT_SECTION_MARGIN_SEC
+    };
+    let start = (clip_start - margin).max(0.0);
+    let raw_end = clip_end + margin;
     let end = match video_duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
         Some(dur) => raw_end.min(dur),
         None => raw_end,
     };
     (start, end.max(start + 1.0))
+}
+
+fn compute_prepare_section_range(
+    clip_start: f64,
+    clip_end: f64,
+    extra_range: Option<(f64, f64)>,
+    video_duration_sec: Option<f64>,
+    margin_sec: f64,
+) -> (f64, f64) {
+    let (lo, hi) = match extra_range {
+        Some((s, e)) => (s.min(clip_start), e.max(clip_end)),
+        None => (clip_start, clip_end),
+    };
+    compute_padded_section_range(lo, hi, video_duration_sec, margin_sec)
+}
+
+fn section_margin_tolerance(margin_sec: f64) -> f64 {
+    (margin_sec * 0.05).clamp(0.25, 1.5)
 }
 
 fn compute_section_offsets(

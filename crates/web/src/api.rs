@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Path as AxumPath, Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
@@ -13,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kicklarkcia_core::{
     validate_focus_x, AnalysisBackend, Clip, ClipEdit, ClipLayout, CoreError, ProgressEvent,
-    Recording, ScanResult, Settings, ToolPaths,
+    Recording, RecutProgressFn, ScanResult, Settings, ToolPaths,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::range::{build_content_disposition, stream_mp4_file};
+use crate::range::{build_clip_download_disposition, stream_jpeg_file, stream_mp4_file};
 use crate::AppState;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,11 +52,31 @@ pub enum RecutPhase {
     Failed,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RecutState {
     pub clip_id: i64,
     pub status: RecutPhase,
+    pub percent: f64,
+    pub message: String,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SourcePreparePhase {
+    Ready,
+    Preparing,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SourcePrepareState {
+    pub clip_id: i64,
+    pub state: SourcePreparePhase,
+    pub percent: f64,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip: Option<Clip>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,6 +84,7 @@ pub struct RecutState {
 pub enum WebEvent {
     Recut(RecutState),
     RecutDone { clip: Clip },
+    SourcePrepare(SourcePrepareState),
     Scan(ScanResult),
 }
 
@@ -74,6 +96,7 @@ pub struct StatusResponse {
     pub warnings: Vec<String>,
     pub active_progress: Option<ProgressEvent>,
     pub recuts: HashMap<i64, RecutState>,
+    pub prepares: HashMap<i64, SourcePrepareState>,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,13 +111,29 @@ pub struct ClipDto {
     #[serde(flatten)]
     pub clip: Clip,
     pub recording_title: Option<String>,
+    pub recording_published_at: Option<i64>,
+    pub recording_channel: Option<String>,
+    pub video_duration_sec: Option<f64>,
+    pub source_ready: bool,
     pub recut: Option<RecutState>,
+    pub prepare: Option<SourcePrepareState>,
     pub file_exists: bool,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ClipListQuery {
     pub recording_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MediaVersionQuery {
+    pub v: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PrepareSourceRequest {
+    pub start_sec: f64,
+    pub end_sec: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +259,11 @@ pub async fn get_status(State(state): State<AppState>) -> Response {
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let prepares = state
+        .prepare_states
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
 
     json_no_store(
         StatusCode::OK,
@@ -230,6 +274,7 @@ pub async fn get_status(State(state): State<AppState>) -> Response {
             warnings,
             active_progress,
             recuts,
+            prepares,
         },
     )
 }
@@ -306,11 +351,15 @@ pub async fn list_clips(
         Err(err) => return map_core_error(err),
     };
 
-    let rec_titles: HashMap<i64, String> =
-        recordings.into_iter().map(|r| (r.id, r.title)).collect();
+    let rec_map: HashMap<i64, Recording> = recordings.into_iter().map(|r| (r.id, r)).collect();
 
     let recuts = state
         .recut_states
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let prepares = state
+        .prepare_states
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
@@ -318,8 +367,14 @@ pub async fn list_clips(
     let dtos: Vec<ClipDto> = clips
         .into_iter()
         .map(|clip| {
-            let recording_title = rec_titles.get(&clip.recording_id).cloned();
+            let rec = rec_map.get(&clip.recording_id);
+            let recording_title = rec.map(|r| r.title.clone());
+            let recording_published_at = rec.and_then(|r| r.published_at.or(Some(r.created_at)));
+            let recording_channel = rec.map(|r| r.channel.clone());
+            let video_duration_sec = rec.and_then(|r| r.duration_sec);
+            let source_ready = state.core.is_clip_source_ready(&clip, video_duration_sec);
             let recut = recuts.get(&clip.id).cloned();
+            let prepare = prepares.get(&clip.id).cloned();
             let file_exists = state
                 .core
                 .clip_file_path(clip.id)
@@ -328,7 +383,12 @@ pub async fn list_clips(
             ClipDto {
                 clip,
                 recording_title,
+                recording_published_at,
+                recording_channel,
+                video_duration_sec,
+                source_ready,
                 recut,
+                prepare,
                 file_exists,
             }
         })
@@ -349,15 +409,22 @@ pub async fn get_clip(State(state): State<AppState>, AxumPath(id): AxumPath<i64>
         Err(err) => return map_core_error(err),
     };
 
-    let recording_title = state
-        .core
-        .get_recording(clip.recording_id)
-        .ok()
-        .flatten()
-        .map(|r| r.title);
+    let rec = state.core.get_recording(clip.recording_id).ok().flatten();
+    let recording_title = rec.as_ref().map(|r| r.title.clone());
+    let recording_published_at = rec
+        .as_ref()
+        .and_then(|r| r.published_at.or(Some(r.created_at)));
+    let recording_channel = rec.as_ref().map(|r| r.channel.clone());
+    let video_duration_sec = rec.as_ref().and_then(|r| r.duration_sec);
+    let source_ready = state.core.is_clip_source_ready(&clip, video_duration_sec);
 
     let recut = state
         .recut_states
+        .read()
+        .ok()
+        .and_then(|g| g.get(&clip.id).cloned());
+    let prepare = state
+        .prepare_states
         .read()
         .ok()
         .and_then(|g| g.get(&clip.id).cloned());
@@ -373,7 +440,12 @@ pub async fn get_clip(State(state): State<AppState>, AxumPath(id): AxumPath<i64>
         &ClipDto {
             clip,
             recording_title,
+            recording_published_at,
+            recording_channel,
+            video_duration_sec,
+            source_ready,
             recut,
+            prepare,
             file_exists,
         },
     )
@@ -490,6 +562,8 @@ pub async fn recut_clip(
     let running_state = RecutState {
         clip_id: id,
         status: RecutPhase::Running,
+        percent: 0.0,
+        message: "Klip yeniden kesiliyor".to_string(),
         error: None,
     };
 
@@ -519,7 +593,32 @@ pub async fn recut_clip(
 
     let bg_state = state.clone();
     tokio::spawn(async move {
-        match bg_state.core.edit_and_recut_clip(id, edit).await {
+        let mut last_pct: i64 = -1;
+        let prog_state = bg_state.clone();
+        let on_progress: RecutProgressFn = Box::new(move |pct: f64, msg: String| {
+            let rounded = pct.clamp(0.0, 100.0).round() as i64;
+            if rounded == last_pct {
+                return;
+            }
+            last_pct = rounded;
+            let next_state = RecutState {
+                clip_id: id,
+                status: RecutPhase::Running,
+                percent: pct.clamp(0.0, 100.0),
+                message: msg,
+                error: None,
+            };
+            if let Ok(mut guard) = prog_state.recut_states.write() {
+                guard.insert(id, next_state.clone());
+            }
+            let _ = prog_state.web_events_tx.send(WebEvent::Recut(next_state));
+        });
+
+        match bg_state
+            .core
+            .edit_and_recut_clip_with_progress(id, edit, Some(on_progress))
+            .await
+        {
             Ok(updated_clip) => {
                 if let Ok(mut guard) = bg_state.recut_states.write() {
                     guard.remove(&id);
@@ -532,6 +631,8 @@ pub async fn recut_clip(
                 let failed = RecutState {
                     clip_id: id,
                     status: RecutPhase::Failed,
+                    percent: 0.0,
+                    message: "Yeniden kesme başarısız oldu".to_string(),
                     error: Some(err.to_string()),
                 };
                 if let Ok(mut guard) = bg_state.recut_states.write() {
@@ -566,6 +667,9 @@ pub async fn delete_clip(State(state): State<AppState>, AxumPath(id): AxumPath<i
     match state.core.delete_clip(id).await {
         Ok(()) => {
             if let Ok(mut guard) = state.recut_states.write() {
+                guard.remove(&id);
+            }
+            if let Ok(mut guard) = state.prepare_states.write() {
                 guard.remove(&id);
             }
             json_no_store(StatusCode::OK, &DeleteResponse { deleted: true, id })
@@ -607,8 +711,234 @@ pub async fn download_clip_video(
         Ok(p) => p,
         Err(err) => return map_core_error(err),
     };
-    let cd = build_content_disposition(clip.id, &clip.title);
+    let (channel, ts) = resolve_clip_download_meta(&state, &clip);
+    let cd = build_clip_download_disposition(clip.id, &channel, ts, &clip.title, false);
     stream_mp4_file(&path, &method, &headers, Some(cd)).await
+}
+
+pub async fn get_clip_thumb(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    Query(query): Query<MediaVersionQuery>,
+    method: Method,
+) -> Response {
+    let path = match state.core.ensure_clip_thumbnail(id).await {
+        Ok(p) => p,
+        Err(err) => return map_core_error(err),
+    };
+    let cache = if query.v.is_some() {
+        "private, max-age=3600"
+    } else {
+        "no-cache"
+    };
+    stream_jpeg_file(&path, &method, cache).await
+}
+
+pub async fn get_clip_strip(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    Query(query): Query<MediaVersionQuery>,
+    method: Method,
+) -> Response {
+    let path = match state.core.ensure_clip_filmstrip(id).await {
+        Ok(p) => p,
+        Err(err) => return map_core_error(err),
+    };
+    let cache = if query.v.is_some() {
+        "private, max-age=3600"
+    } else {
+        "no-cache"
+    };
+    stream_jpeg_file(&path, &method, cache).await
+}
+
+pub async fn stream_clip_source(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let path = match state.core.section_file_path(id) {
+        Ok(p) => p,
+        Err(err) => return map_core_error(err),
+    };
+    stream_mp4_file(&path, &method, &headers, None).await
+}
+
+pub async fn download_clip_source(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let clip = match state.core.get_clip(id) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                &format!("Klip bulunamadı (id={id})."),
+            );
+        }
+        Err(err) => return map_core_error(err),
+    };
+    let path = match state.core.section_file_path(id) {
+        Ok(p) => p,
+        Err(err) => return map_core_error(err),
+    };
+    let (channel, ts) = resolve_clip_download_meta(&state, &clip);
+    let cd = build_clip_download_disposition(clip.id, &channel, ts, &clip.title, true);
+    stream_mp4_file(&path, &method, &headers, Some(cd)).await
+}
+
+pub async fn prepare_clip_source(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    body: Bytes,
+) -> Response {
+    let extra_range = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<PrepareSourceRequest>(&body) {
+            Ok(req) => {
+                if !req.start_sec.is_finite()
+                    || !req.end_sec.is_finite()
+                    || req.start_sec < 0.0
+                    || req.start_sec >= req.end_sec
+                    || (req.end_sec - req.start_sec) < 1.0
+                {
+                    return error_response(StatusCode::BAD_REQUEST, "Geçersiz klip zaman aralığı.");
+                }
+                Some((req.start_sec, req.end_sec))
+            }
+            Err(_) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Geçersiz JSON verisi veya beklenen alan türüyle uyumsuz değer.",
+                );
+            }
+        }
+    };
+
+    let clip = match state.core.get_clip(id) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                &format!("Klip bulunamadı (id={id})."),
+            );
+        }
+        Err(err) => return map_core_error(err),
+    };
+
+    let video_duration = state
+        .core
+        .get_recording(clip.recording_id)
+        .ok()
+        .flatten()
+        .and_then(|r| r.duration_sec);
+
+    if state
+        .core
+        .is_section_covering_full_margin(&clip, extra_range, video_duration)
+    {
+        if let Ok(mut guard) = state.prepare_states.write() {
+            guard.remove(&id);
+        }
+        let ready = SourcePrepareState {
+            clip_id: id,
+            state: SourcePreparePhase::Ready,
+            percent: 100.0,
+            message: "Kaynak hazır.".to_string(),
+            clip: Some(clip),
+        };
+        return json_no_store(StatusCode::OK, &ready);
+    }
+
+    let margin_display = state.core.section_margin_sec().round() as u64;
+    let preparing_state = SourcePrepareState {
+        clip_id: id,
+        state: SourcePreparePhase::Preparing,
+        percent: 5.0,
+        message: format!("{margin_display} saniyelik paylar getiriliyor"),
+        clip: None,
+    };
+
+    {
+        let Ok(mut guard) = state.prepare_states.write() else {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Durum kilidi alınamadı.");
+        };
+        if let Some(existing) = guard.get(&id) {
+            if existing.state == SourcePreparePhase::Preparing {
+                // Idempotent: one active prepare per clip.
+                return json_no_store(StatusCode::ACCEPTED, existing);
+            }
+        }
+        guard.insert(id, preparing_state.clone());
+    }
+
+    let _ = state
+        .web_events_tx
+        .send(WebEvent::SourcePrepare(preparing_state.clone()));
+
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        let prog_state = bg_state.clone();
+        let on_progress: RecutProgressFn = Box::new(move |pct: f64, msg: String| {
+            let next = SourcePrepareState {
+                clip_id: id,
+                state: SourcePreparePhase::Preparing,
+                percent: pct.clamp(0.0, 99.0),
+                message: msg,
+                clip: None,
+            };
+            if let Ok(mut guard) = prog_state.prepare_states.write() {
+                guard.insert(id, next.clone());
+            }
+            let _ = prog_state.web_events_tx.send(WebEvent::SourcePrepare(next));
+        });
+
+        match bg_state
+            .core
+            .prepare_clip_source(id, extra_range, Some(on_progress))
+            .await
+        {
+            Ok(updated_clip) => {
+                if let Ok(mut guard) = bg_state.prepare_states.write() {
+                    guard.remove(&id);
+                }
+                let ready = SourcePrepareState {
+                    clip_id: id,
+                    state: SourcePreparePhase::Ready,
+                    percent: 100.0,
+                    message: "Kaynak hazır.".to_string(),
+                    clip: Some(updated_clip),
+                };
+                let _ = bg_state.web_events_tx.send(WebEvent::SourcePrepare(ready));
+            }
+            Err(err) => {
+                let failed = SourcePrepareState {
+                    clip_id: id,
+                    state: SourcePreparePhase::Failed,
+                    percent: 0.0,
+                    message: err.to_string(),
+                    clip: None,
+                };
+                if let Ok(mut guard) = bg_state.prepare_states.write() {
+                    guard.insert(id, failed.clone());
+                }
+                let _ = bg_state.web_events_tx.send(WebEvent::SourcePrepare(failed));
+            }
+        }
+    });
+
+    json_no_store(StatusCode::ACCEPTED, &preparing_state)
+}
+
+fn resolve_clip_download_meta(state: &AppState, clip: &Clip) -> (String, i64) {
+    match state.core.get_recording(clip.recording_id).ok().flatten() {
+        Some(rec) => (rec.channel, rec.published_at.unwrap_or(rec.created_at)),
+        None => ("kick".to_string(), clip.created_at),
+    }
 }
 
 pub async fn get_settings(State(state): State<AppState>) -> Response {
@@ -672,6 +1002,7 @@ pub async fn events_sse(State(state): State<AppState>) -> impl IntoResponse {
                             let event_name = match &evt {
                                 WebEvent::Recut(_) => "recut",
                                 WebEvent::RecutDone { .. } => "recut_done",
+                                WebEvent::SourcePrepare(_) => "source_prepare",
                                 WebEvent::Scan(_) => "scan",
                             };
                             if let Ok(data) = serde_json::to_string(&evt) {

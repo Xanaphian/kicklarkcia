@@ -1,15 +1,17 @@
-use std::path::Path;
-use std::sync::Arc;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY,
-    CONTENT_TYPE, HOST, ORIGIN, RANGE, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use kicklarkcia_core::db::Database;
+use kicklarkcia_core::process::{run_command_capture, DEFAULT_STDERR_TAIL_BYTES};
 use kicklarkcia_core::{
     AnalysisBackend, ApiKeySource, Clip, ClipCandidate, ClipLayout, CoreConfig, CoreService,
     DownloadProgressFn, FixedDiskSpaceChecker, KickClient, Result as CoreResult, ScannedEntry,
@@ -28,6 +30,20 @@ const TEST_SECRET_KEY: &str = "FAKE-TEST-KEY-DO-NOT-LEAK-998877";
 
 struct FakeKickClient {
     entries: Vec<ScannedEntry>,
+    source_video: Option<PathBuf>,
+    section_calls: Arc<Mutex<Vec<(f64, f64)>>>,
+    section_delay: std::time::Duration,
+}
+
+impl FakeKickClient {
+    fn with_entries(entries: Vec<ScannedEntry>) -> Self {
+        Self {
+            entries,
+            source_video: None,
+            section_calls: Arc::new(Mutex::new(Vec::new())),
+            section_delay: std::time::Duration::ZERO,
+        }
+    }
 }
 
 #[async_trait]
@@ -51,10 +67,41 @@ impl KickClient for FakeKickClient {
         &self,
         _channel: &str,
         _kick_id: &str,
-        _start_sec: f64,
-        _end_sec: f64,
-        _dest_tmp_path: &Path,
+        start_sec: f64,
+        end_sec: f64,
+        dest_tmp_path: &Path,
     ) -> CoreResult<()> {
+        self.section_calls
+            .lock()
+            .unwrap()
+            .push((start_sec, end_sec));
+        if !self.section_delay.is_zero() {
+            tokio::time::sleep(self.section_delay).await;
+        }
+        if let Some(ref src) = self.source_video {
+            if let Some(parent) = dest_tmp_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let dur = (end_sec - start_sec).max(0.5);
+            let args: Vec<OsString> = vec![
+                "-y".into(),
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-ss".into(),
+                format!("{start_sec:.3}").into(),
+                "-i".into(),
+                src.as_os_str().to_os_string(),
+                "-t".into(),
+                format!("{dur:.3}").into(),
+                "-c".into(),
+                "copy".into(),
+                dest_tmp_path.as_os_str().to_os_string(),
+            ];
+            let out =
+                run_command_capture(Path::new("ffmpeg"), &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+            assert!(out.success, "fake section failed: {}", out.stderr_tail);
+        }
         Ok(())
     }
 }
@@ -74,16 +121,14 @@ impl TestHarness {
         let mut cfg = CoreConfig::new(&data_dir);
         cfg.api_key_source = api_key_source.clone();
 
-        let kick = Arc::new(FakeKickClient {
-            entries: vec![ScannedEntry {
-                kick_id: "123e4567-e89b-12d3-a456-426614174000".to_string(),
-                title: "Sohbet ve tepki yayını".to_string(),
-                duration_sec: Some(3600.0),
-                published_at: Some(1_730_000_000),
-                availability: "public".to_string(),
-                is_live: false,
-            }],
-        });
+        let kick = Arc::new(FakeKickClient::with_entries(vec![ScannedEntry {
+            kick_id: "123e4567-e89b-12d3-a456-426614174000".to_string(),
+            title: "Sohbet ve tepki yayını".to_string(),
+            duration_sec: Some(3600.0),
+            published_at: Some(1_730_000_000),
+            availability: "public".to_string(),
+            is_live: false,
+        }]));
         let disk = Arc::new(FixedDiskSpaceChecker {
             available: 100 * 1024 * 1024 * 1024,
         });
@@ -355,7 +400,7 @@ async fn range_requests_and_download_content_disposition_work_correctly() {
         assert_eq!(headers.get(CONTENT_RANGE).unwrap(), "bytes */100");
     }
 
-    // Download endpoint -> safe Content-Disposition with UTF-8 filename* + Range support
+    // Download endpoint -> safe <channel>-<date>-<title slug>.mp4 + Range support
     let req = Request::builder()
         .method(Method::GET)
         .uri(&download_uri)
@@ -371,9 +416,11 @@ async fn range_requests_and_download_content_disposition_work_correctly() {
         .expect("Content-Disposition")
         .to_str()
         .unwrap();
-    assert!(cd.starts_with("attachment; filename=\"Cok komik anlar sasirdi.mp4\""));
-    assert!(cd.contains("filename*=UTF-8''"));
-    assert!(cd.contains("%C3%87ok"));
+    // Recording published_at = 1_730_100_000 -> 2024-10-28 UTC
+    assert_eq!(
+        cd,
+        "attachment; filename=\"larkcia-2024-10-28-cok-komik-anlar-sasirdi.mp4\"; filename*=UTF-8''larkcia-2024-10-28-cok-komik-anlar-sasirdi.mp4"
+    );
     assert!(!cd.contains('/'));
     assert!(!cd.contains('\r'));
     assert!(!cd.contains('\n'));
@@ -387,6 +434,10 @@ async fn unknown_ids_return_404() {
         "/api/clips/99999",
         "/api/clips/99999/video",
         "/api/clips/99999/download",
+        "/api/clips/99999/thumb",
+        "/api/clips/99999/strip",
+        "/api/clips/99999/source",
+        "/api/clips/99999/source/download",
     ] {
         let (status, _, _) = harness.send(get_req(uri, Some(TEST_HOST))).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "GET {uri}");
@@ -399,6 +450,7 @@ async fn unknown_ids_return_404() {
             "/api/clips/99999/recut",
             Some(r#"{"start_sec":1,"end_sec":10,"layout":"blur","title":"x"}"#),
         ),
+        (Method::POST, "/api/clips/99999/source/prepare", None),
         (Method::POST, "/api/recordings/99999/enqueue", None),
         (Method::POST, "/api/recordings/99999/retry", None),
     ] {
@@ -608,7 +660,7 @@ async fn gemini_api_key_never_appears_in_any_response_and_status_warnings_match_
 async fn sse_stream_ends_cleanly_on_shutdown() {
     let tmp = TempDir::new().expect("tempdir");
     let cfg = CoreConfig::new(tmp.path());
-    let kick = Arc::new(FakeKickClient { entries: vec![] });
+    let kick = Arc::new(FakeKickClient::with_entries(vec![]));
     let disk = Arc::new(FixedDiskSpaceChecker {
         available: 100 * 1024 * 1024 * 1024,
     });
@@ -757,18 +809,291 @@ async fn recut_validates_focus_x_and_ui_exposes_larkcia_and_focus_slider() {
     let (status, _, _) = harness.send(req).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Embedded UI includes larkcia option and focus slider label "Kadraj (sol - sağ)"
-    let (status, _, html) = harness.send(get_req("/", Some(TEST_HOST))).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(String::from_utf8_lossy(&html).contains(r#"value="larkcia""#));
+    // Embedded UI modules serve cleanly and expose wide/larkcia layouts and focus slider
+    for static_path in [
+        "/",
+        "/static/styles.css",
+        "/static/app.js",
+        "/static/api.js",
+        "/static/icons.js",
+        "/static/format.js",
+        "/static/clips.js",
+        "/static/editor.js",
+        "/static/recordings.js",
+        "/static/settings.js",
+    ] {
+        let (status, _, _) = harness.send(get_req(static_path, Some(TEST_HOST))).await;
+        assert_eq!(status, StatusCode::OK, "GET {static_path}");
+    }
 
-    let (status, _, js) = harness
-        .send(get_req("/static/app.js", Some(TEST_HOST)))
+    let (status, _, editor_js) = harness
+        .send(get_req("/static/editor.js", Some(TEST_HOST)))
         .await;
     assert_eq!(status, StatusCode::OK);
-    let js_str = String::from_utf8_lossy(&js);
-    assert!(js_str.contains("Kadraj (sol - sağ)"));
-    assert!(js_str.contains("focus_x"));
+    let editor_str = String::from_utf8_lossy(&editor_js);
+    assert!(editor_str.contains("wide"));
+    assert!(editor_str.contains("larkcia"));
+    assert!(editor_str.contains("Kadraj (sol - sağ)"));
+    assert!(editor_str.contains("focus_x"));
+    assert!(editor_str.contains("Paylı indir"));
+}
+
+#[tokio::test]
+async fn new_media_routes_source_prepare_and_rubik_font() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let vod = tmp.path().join("tiny_vod.mp4");
+
+    // Generate tiny 24s 320x180 10fps h264/aac video (fast!)
+    let gen_args: Vec<OsString> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-f".into(),
+        "lavfi".into(),
+        "-i".into(),
+        "testsrc2=size=320x180:rate=10:duration=24".into(),
+        "-f".into(),
+        "lavfi".into(),
+        "-i".into(),
+        "sine=frequency=440:duration=24".into(),
+        "-c:v".into(),
+        "libx264".into(),
+        "-preset".into(),
+        "ultrafast".into(),
+        "-g".into(),
+        "20".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-shortest".into(),
+        vod.as_os_str().to_os_string(),
+    ];
+    let out = run_command_capture(Path::new("ffmpeg"), &gen_args, DEFAULT_STDERR_TAIL_BYTES)
+        .await
+        .expect("gen vod");
+    assert!(out.success, "gen vod failed: {}", out.stderr_tail);
+
+    let mut cfg = CoreConfig::new(&data_dir);
+    cfg.api_key_source = ApiKeySource::Missing;
+    cfg.section_margin_sec = 8.0;
+
+    let section_calls = Arc::new(Mutex::new(Vec::new()));
+    let kick = Arc::new(FakeKickClient {
+        entries: vec![],
+        source_video: Some(vod.clone()),
+        section_calls: section_calls.clone(),
+        section_delay: std::time::Duration::from_millis(80),
+    });
+    let disk = Arc::new(FixedDiskSpaceChecker {
+        available: 100 * 1024 * 1024 * 1024,
+    });
+    let core = Arc::new(CoreService::with_dependencies(cfg, kick, disk).unwrap());
+    let state = AppState::new(
+        core.clone(),
+        TEST_PORT,
+        ApiKeySource::Missing,
+        ToolsStatus::all_present(),
+    );
+    let router = build_router(state);
+
+    // Seed old clip with 3s margins [7.0, 15.0] inside 24s recording (less than 8s full margin!)
+    let db = Database::open(&data_dir.join("kicklarkcia.db")).unwrap();
+    db.apply_scan(
+        "larkcia",
+        &[ScannedEntry {
+            kick_id: "333e4567-e89b-12d3-a456-426614174001".to_string(),
+            title: "Gece Yayını".to_string(),
+            duration_sec: Some(24.0),
+            published_at: Some(1_730_100_000),
+            availability: "public".to_string(),
+            is_live: false,
+        }],
+    )
+    .unwrap();
+    let rec_id = db.list_recordings().unwrap()[0].id;
+    let clip = db
+        .finish_analysis(
+            rec_id,
+            &[ClipCandidate {
+                start_sec: 10.0,
+                end_sec: 14.0,
+                title: "Siyah Giyme İşi".to_string(),
+                reason: "Komik".to_string(),
+                score: 90,
+                focus_x: 0.5,
+            }],
+            ClipLayout::Larkcia,
+        )
+        .unwrap()
+        .remove(0);
+
+    let clip_sentinel = b"KEEP_OLD_CLIP_FILE".to_vec();
+    tokio::fs::write(core.clip_file_path(clip.id).unwrap(), &clip_sentinel)
+        .await
+        .unwrap();
+    tokio::fs::copy(&vod, core.section_file_path(clip.id).unwrap())
+        .await
+        .unwrap();
+    db.update_clip_section(clip.id, 7.0, 17.0).unwrap();
+    db.mark_clip_cut_done(clip.id).unwrap();
+
+    // 1. GET /static/rubik.ttf -> 200 OK, font/ttf, long cache
+    let resp = router
+        .clone()
+        .oneshot(get_req("/static/rubik.ttf", Some(TEST_HOST)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "font/ttf");
+    assert!(resp
+        .headers()
+        .get(CACHE_CONTROL)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("max-age=31536000"));
+    let font_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(font_bytes.len() > 10_000);
+
+    // 2. GET /api/clips/{id} -> includes source_ready=false and video_duration_sec=24.0
+    let resp = router
+        .clone()
+        .oneshot(get_req(&format!("/api/clips/{}", clip.id), Some(TEST_HOST)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let clip_json: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(clip_json["source_ready"], Value::Bool(false));
+    assert_eq!(clip_json["video_duration_sec"], Value::from(24.0));
+
+    // 3. GET /api/clips/{id}/thumb and /strip -> lazy generation, image/jpeg
+    for path in [
+        format!("/api/clips/{}/thumb?v=1", clip.id),
+        format!("/api/clips/{}/strip?v=1", clip.id),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(get_req(&path, Some(TEST_HOST)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "GET {path}");
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/jpeg");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.len() > 100 && bytes[0] == 0xFF && bytes[1] == 0xD8);
+    }
+
+    // 4. GET /api/clips/{id}/source -> supports byte ranges (206)
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/clips/{}/source", clip.id))
+        .header(HOST, TEST_HOST)
+        .header(RANGE, "bytes=0-31")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "video/mp4");
+    assert_eq!(resp.headers().get(CONTENT_LENGTH).unwrap(), "32");
+
+    // 5. GET /api/clips/{id}/source/download -> -payli.mp4 Content-Disposition
+    let resp = router
+        .clone()
+        .oneshot(get_req(
+            &format!("/api/clips/{}/source/download", clip.id),
+            Some(TEST_HOST),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cd = resp
+        .headers()
+        .get(CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        cd,
+        "attachment; filename=\"larkcia-2024-10-28-siyah-giyme-isi-payli.mp4\"; filename*=UTF-8''larkcia-2024-10-28-siyah-giyme-isi-payli.mp4"
+    );
+
+    // 6. POST /api/clips/{id}/source/prepare without Origin -> 403
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/clips/{}/source/prepare", clip.id))
+        .header(HOST, TEST_HOST)
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 7. POST /api/clips/{id}/source/prepare with Origin -> 202 preparing, idempotent on 2nd call!
+    let make_prepare_req = || {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/clips/{}/source/prepare", clip.id))
+            .header(HOST, TEST_HOST)
+            .header(ORIGIN, TEST_ORIGIN)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let resp1 = router.clone().oneshot(make_prepare_req()).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::ACCEPTED);
+    let body1: Value =
+        serde_json::from_slice(&resp1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body1["state"], Value::String("preparing".to_string()));
+
+    let resp2 = router.clone().oneshot(make_prepare_req()).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::ACCEPTED);
+    let body2: Value =
+        serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body2["state"], Value::String("preparing".to_string()));
+
+    // Wait for prepare to finish -> POST returns 200 ready, only 1 download happened, clip file untouched!
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let resp = router
+            .clone()
+            .oneshot(get_req(&format!("/api/clips/{}", clip.id), Some(TEST_HOST)))
+            .await
+            .unwrap();
+        let val: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        if val["source_ready"] == Value::Bool(true) {
+            assert_eq!(val["start_sec"], Value::from(10.0));
+            assert_eq!(val["end_sec"], Value::from(14.0));
+            assert_eq!(val["section_start_sec"], Value::from(2.0));
+            assert_eq!(val["section_end_sec"], Value::from(22.0));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for source/prepare to complete"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(
+        section_calls.lock().unwrap().len(),
+        1,
+        "idempotent prepare must trigger only one download"
+    );
+    assert_eq!(
+        tokio::fs::read(core.clip_file_path(clip.id).unwrap())
+            .await
+            .unwrap(),
+        clip_sentinel
+    );
+
+    // Subsequent prepare call returns 200 ready immediately!
+    let resp3 = router.clone().oneshot(make_prepare_req()).await.unwrap();
+    assert_eq!(resp3.status(), StatusCode::OK);
+    let body3: Value =
+        serde_json::from_slice(&resp3.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body3["state"], Value::String("ready".to_string()));
 }
 
 fn assert_security_headers(headers: &axum::http::HeaderMap) {

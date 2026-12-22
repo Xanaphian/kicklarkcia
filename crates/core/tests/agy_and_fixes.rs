@@ -322,6 +322,7 @@ struct FakeKickState {
     active_section_downloads: Arc<AtomicUsize>,
     max_concurrent_section_downloads: Arc<AtomicUsize>,
     section_delay: Duration,
+    fail_section_starting_at_or_after: Option<f64>,
     check_clip_path_on_second_section: Option<PathBuf>,
     second_section_started_while_first_clip_unwritten: bool,
 }
@@ -430,10 +431,16 @@ impl KickClient for FakeKickClient {
                     st.second_section_started_while_first_clip_unwritten = !clip1_path.exists();
                 }
             }
-            let beh = st
-                .section_behaviors
-                .pop_front()
-                .unwrap_or(SectionBehavior::Normal);
+            let beh = if st
+                .fail_section_starting_at_or_after
+                .is_some_and(|thresh| start_sec >= thresh)
+            {
+                SectionBehavior::FailUnavailable
+            } else {
+                st.section_behaviors
+                    .pop_front()
+                    .unwrap_or(SectionBehavior::Normal)
+            };
             let hook = st.section_pause_first.take();
             (
                 st.source_video.clone(),
@@ -590,6 +597,7 @@ async fn e2e_agy_success_with_offsets_and_section_cutting() {
     let mut cfg = fast_agy_config(dir.path().join("data"));
     cfg.chunk_duration_sec = 14.0;
     cfg.chunk_overlap_sec = 2.0;
+    cfg.section_margin_sec = 5.0;
 
     let core = CoreService::with_dependencies_and_agy_runner(
         cfg,
@@ -653,13 +661,15 @@ async fn e2e_agy_success_with_offsets_and_section_cutting() {
         assert!(prompt.contains("\"MediaResolution\": \"low\""));
     }
 
-    // Verify offset was added (chunk 1 starts at 12s -> 00:02..00:10 = 14s..22s)
+    // Verify offset was added (chunk 1 starts at 12s -> 00:02..00:10 = 14s..22s).
+    // Default layout is `wide`, so automatic cut snaps start to the preceding keyframe
+    // within section [9.0, 24.0] and preserves end_sec = 22.0.
     let clips = core.list_clips(Some(done.id)).unwrap();
     assert_eq!(clips.len(), 1);
     let clip = &clips[0];
-    assert!((clip.start_sec - 14.0).abs() < 0.01);
+    assert!(clip.start_sec >= 9.0 && clip.start_sec <= 14.01);
     assert!((clip.end_sec - 22.0).abs() < 0.01);
-    assert_eq!(clip.layout, ClipLayout::Larkcia);
+    assert_eq!(clip.layout, ClipLayout::Wide);
     assert!((clip.focus_x - 0.65).abs() < 0.01);
     assert!(clip.cut_done);
 
@@ -671,18 +681,20 @@ async fn e2e_agy_success_with_offsets_and_section_cutting() {
     assert!(core.section_file_path(clip.id).unwrap().exists());
     assert!((clip.section_start_sec.unwrap() - 9.0).abs() < 0.1);
 
-    // Verify real ffprobe on resulting clip
+    // Verify real ffprobe on resulting wide clip (keeps source 640x360 h264/aac)
     let media = FfmpegMedia::new(&ToolPaths::default());
     let probed = media
         .probe(&core.clip_file_path(clip.id).unwrap())
         .await
         .unwrap();
-    assert_eq!(probed.width, 1080);
-    assert_eq!(probed.height, 1920);
+    assert_eq!(probed.width, 640);
+    assert_eq!(probed.height, 360);
     assert_eq!(probed.video_codec.as_deref(), Some("h264"));
     assert_eq!(probed.pix_fmt.as_deref(), Some("yuv420p"));
     assert_eq!(probed.audio_codec.as_deref(), Some("aac"));
-    assert!((probed.duration_sec - 8.0).abs() < 1.0);
+    assert!((probed.duration_sec - (clip.end_sec - clip.start_sec)).abs() < 1.0);
+    assert!(core.thumb_file_path(clip.id).unwrap().exists());
+    assert!(core.strip_file_path(clip.id).unwrap().exists());
 }
 
 // =========================================================================
@@ -1061,8 +1073,10 @@ async fn section_reuse_refetch_sanity_check_and_delete_cleanup() {
     kick.push_section_behavior(SectionBehavior::Normal);
 
     let data_dir = dir.path().join("data");
+    let mut cfg = fast_agy_config(&data_dir);
+    cfg.section_margin_sec = 5.0;
     let core = CoreService::with_dependencies_and_agy_runner(
-        fast_agy_config(&data_dir),
+        cfg,
         kick.clone(),
         plenty_disk(),
         Arc::new(FakeAgyRunner::default()),
@@ -1851,8 +1865,10 @@ async fn step_cut_prefetches_next_section_and_reports_failed_prefetch_on_its_tur
             "public",
         )]);
 
+        let mut cfg = fast_agy_config(&data_dir);
+        cfg.section_margin_sec = 5.0;
         let core = CoreService::with_dependencies_and_agy_runner(
-            fast_agy_config(&data_dir),
+            cfg,
             kick.clone(),
             plenty_disk(),
             Arc::new(FakeAgyRunner::default()),
@@ -1914,9 +1930,13 @@ async fn step_cut_prefetches_next_section_and_reports_failed_prefetch_on_its_tur
                 st.second_section_started_while_first_clip_unwritten,
             )
         };
+        assert!(
+            (1..=3).contains(&max_conc),
+            "at most 3 section downloads may run in parallel (got {max_conc})"
+        );
         assert_eq!(
-            max_conc, 1,
-            "at most one section download may run at a time"
+            max_conc, 3,
+            "with 3 clips and download delay, all 3 section downloads should run in parallel"
         );
         assert!(
             overlapped,
@@ -1939,11 +1959,14 @@ async fn step_cut_prefetches_next_section_and_reports_failed_prefetch_on_its_tur
             false,
             "public",
         )]);
-        kick.push_section_behavior(SectionBehavior::Normal); // clip 1 succeeds
-        kick.push_section_behavior(SectionBehavior::FailUnavailable); // clip 2 prefetch fails
+        // Clip 1 range [1,7] with 5s margin -> [0,12]; Clip 2 range [9,15] -> [4,20].
+        // Fail deterministically on clip 2's section (start >= 3.0) regardless of parallel scheduling order.
+        kick.state.lock().unwrap().fail_section_starting_at_or_after = Some(3.0);
 
+        let mut cfg = fast_agy_config(&data_dir);
+        cfg.section_margin_sec = 5.0;
         let core = CoreService::with_dependencies_and_agy_runner(
-            fast_agy_config(&data_dir),
+            cfg,
             kick.clone(),
             plenty_disk(),
             Arc::new(FakeAgyRunner::default()),
@@ -1997,7 +2020,7 @@ async fn step_cut_prefetches_next_section_and_reports_failed_prefetch_on_its_tur
         assert!(!core.clip_file_path(c2.id).unwrap().exists());
 
         // Retrying succeeds without redownloading clip 1!
-        kick.push_section_behavior(SectionBehavior::Normal);
+        kick.state.lock().unwrap().fail_section_starting_at_or_after = None;
         core.retry_recording(rec.id).unwrap();
         let done = core.process_next_job().await.unwrap().unwrap();
         assert_eq!(done.status, RecordingStatus::Done);

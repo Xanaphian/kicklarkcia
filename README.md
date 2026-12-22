@@ -1,10 +1,12 @@
 # kicklarkcia
 
-`kicklarkcia`, bir Kick kanalındaki (varsayılan `kick.com/larkcia`) yayın bittiğinde kaydı indirir, bilgisayarda oturumu açık Antigravity CLI (`agy`) ile analiz ederek öne çıkan sohbet, tepki ve komik anları bulur, 1080x1920 dikey MP4 kliplere böler ve yerel web arayüzünde sunar.
+`kicklarkcia`, bir Kick kanalındaki (varsayılan `kick.com/larkcia`) yayın bittiğinde kaydı indirir, bilgisayarda oturumu açık Antigravity CLI (`agy`) ile analiz ederek öne çıkan sohbet, tepki ve komik anları bulur, klipleri hazırlar ve yerel bir web arayüzünde sunar.
 
-Varsayılan modda **API anahtarı gerekmez**. Kaydın tamamı analiz için yalnızca 360p indirilir; 1080p yalnızca seçilen kliplerin kesildiği kısa aralıklar için indirilir (istenirse Ayarlar'dan "Tüm yayını 1080p indir" açılabilir).
+Varsayılan modda **API anahtarı gerekmez**. Kaydın tamamı analiz için yalnızca 360p indirilir; 1080p yalnızca seçilen kliplerin 30 saniye öncesi ve 30 saniye sonrası paylı bölümleri için indirilir (aynı anda en fazla 3 bölüm indirmesi). İstenirse Ayarlar'dan "Tüm yayını 1080p indir" açılabilir.
 
-Klipler hiçbir platformda kendiliğinden paylaşılmaz; inceleme, başlangıç/bitiş düzeltme, kadraj ayarı (`focus_x`), düzen değiştirme (`larkcia`, `blur` veya `split`), indirme ve silme işlemleri tamamen yerel web arayüzünden yapılır.
+Varsayılan klip düzeni **`wide`** (orijinal 16:9 görüntü, en fazla 1080p, yeniden kodlamadan `-c copy` akış kopyası) olarak gelir; böylece klipler yayıncının kendi kurgusuna hazır biçimde anında kesilir. İstenirse dikey düzenler (`larkcia`, `blur`, `split`) de klip düzenleyiciden veya Ayarlar'dan seçilebilir.
+
+Klipler hiçbir platformda kendiliğinden paylaşılmaz; tüm izleme, ince ayar, başlık düzenleme, indirme ("Klibi indir" ve "Paylı indir") ve silme işlemleri yerel web arayüzünden yapılır.
 
 ## Gereksinimler
 
@@ -23,9 +25,9 @@ Varsayılan analiz yöntemi `agy` olduğu için `GEMINI_API_KEY` tanımlamanıza
 agy
 ```
 
-Oturum açık olduğu sürece `kicklarkcia` 20 dakikalık düşük boyutlu parçaları `agy` ile izletir. Kota dolduğunda iş hata vermez; durum `Analiz ediliyor (Kota bekleniyor)` olarak bekler ve sıfırlanma saatinde kaldığı parçadan devam eder.
+Oturum açık olduğu sürece `kicklarkcia` 20 dakikalık düşük boyutlu parçaları `agy` ile izletir. Kota dolduğunda iş hata vermez; durum beklemeye geçer ve sıfırlanma saatinde kaldığı parçadan devam eder.
 
-## Başlatma
+## Başlatma ve kullanım
 
 Proje kök klasöründe aşağıdaki komutu çalıştırın:
 
@@ -33,7 +35,19 @@ Proje kök klasöründe aşağıdaki komutu çalıştırın:
 cargo run --release -p kicklarkcia-web
 ```
 
-Sunucu yalnızca yerel makinede (`127.0.0.1`) çalışır ve varsayılan olarak `http://127.0.0.1:4950` adresini dinler. Tarayıcıdan bu adresi açarak **Klipler**, **Yayınlar** ve **Ayarlar** sekmelerini kullanabilirsiniz. Kapatmak için terminalde `Ctrl+C` tuşlarına basın.
+Sunucu yalnızca yerel makinede (`127.0.0.1`) çalışır ve varsayılan olarak `http://127.0.0.1:4950` adresini dinler. Kapatmak için terminalde `Ctrl+C` tuşlarına basın.
+
+### Web arayüzü
+
+- **Klipler (`#/klipler`)**: Yayınlara göre gruplanmış 16:9 küçük resim ızgarası, yayın filtresi ve puan / yayın sırası sıralaması. Masaüstünde bir klibin üzerine gelindiğinde (veya klavye odağıyla) sessiz önizleme başlar; tıklayarak düzenleyici açılır.
+- **Klip düzenleyici (`#/klip/<id>`)**:
+  - 30 sn öncesi ve sonrası payları içeren kaynak video üzerinde çalışır; film şeritli zaman çizgisinde başlangıç/bitiş kolları sürüklenebilir veya **Buradan başlat** (`I`) / **Burada bitir** (`O`) ve ±1 sn / tek kare düğmeleriyle ince ayar yapılabilir.
+  - Aralık saklanan payların içindeyse Kick'ten yeniden indirme yapılmaz; kenara dayanıldığında **30 sn daha getir** ile bölüm genişletilebilir. Yalnızca başlık değiştirildiğinde video dosyasına dokunulmaz.
+  - **Klibi indir** seçili aralığı (`<kanal>-<tarih>-<başlık>.mp4`), **Paylı indir** ise 30 sn paylı bölümü (`...-payli.mp4`) indirir.
+  - Klavye kısayolları: `Boşluk` (oynat/duraklat), `← / →` (1 sn), `Shift + ← / →` (tek kare), `I / O` (başlangıç/bitiş), `N / P` (sonraki/önceki klip), `Esc` (kliplere dön).
+  - İsteğe bağlı dikey çıktılar (`larkcia`, `blur`, `split` ve kadraj ayarı) sağ sütundaki **Dikey düzen seçenekleri** altında yer alır.
+- **Yayınlar (`#/yayinlar`)**: Yayınların tarihi, süresi, durumu, aktif adım ilerlemesi (İndiriliyor / İzleniyor / Kesiliyor), kota beklemesi ve hatalar. **Şimdi kontrol et**, **Klip çıkar** ve **Tekrar dene** işlemleri buradan yapılır.
+- **Ayarlar (`#/ayarlar`)**: Kanal adı, kontrol sıklığı, analiz yöntemi/modeli, otomatik klip süresi ve varsayılan düzen ayarları.
 
 ### İsteğe bağlı ortam değişkenleri
 
@@ -54,16 +68,17 @@ Varsayılan olarak tüm çalışma verileri `data/` klasörü altında (veya `KI
 
 - `data/kicklarkcia.db`: Yayın durumları, analiz sonuçları, klip kayıtları ve ayarlar (SQLite)
 - `data/videos/`: İndirilen kaynak yayın videoları (varsayılan 360p; otomatik silinmez)
-- `data/sections/`: Klip kesimi ve yeniden kesim için indirilen 1080p klip bölümleri (klip silinince temizlenir)
-- `data/clips/`: Kesilen 1080x1920 dikey MP4 klipler
-- `data/work/`: Analiz sırasında kullanılan geçici parçalar (iş bitince temizlenir)
+- `data/sections/`: Klip başına 30 sn paylı 1080p bölümler (`faststart` ile; klip silinince temizlenir)
+- `data/clips/`: Kesilen MP4 klipler (varsayılan 16:9 `wide` veya seçilen dikey düzen)
+- `data/thumbs/`: 16:9 küçük resimler ve 24 karelik zaman çizgisi film şeritleri (klip silinince temizlenir)
+- `data/work/`: Analiz ve bölüm indirme sırasında kullanılan geçici dosyalar (iş bitince temizlenir)
 
 ## Güvenlik notları
 
 - Sunucu yalnızca `127.0.0.1` arayüzüne bağlanır; dış ağdan erişilmez.
 - Tüm isteklerde `Host` başlığı (`127.0.0.1:<port>` veya `localhost:<port>`) doğrulanır.
 - Durum değiştiren (`POST`, `PUT`, `DELETE`) isteklerde aynı yerel `Origin` başlığı zorunludur.
-- Video ve indirme dosya yolları istek parametresinden değil, yalnızca veritabanı kimliğinden türetilir.
+- Video, küçük resim ve indirme dosya yolları istek parametresinden değil, yalnızca veritabanı kimliğinden türetilir.
 
 ## İsteğe bağlı: Gemini API modu (`GEMINI_API_KEY`)
 
@@ -87,4 +102,4 @@ Anahtar yalnızca bellekten okunur; veritabanına, loglara veya web yanıtların
 
 ## Yazı tipi lisansı
 
-`larkcia` düzenindeki klip başlıkları için gömülü **Rubik** değişken yazı tipi (`crates/core/assets/rubik/Rubik-wght.ttf`, The Rubik Project Authors) kullanılmaktadır. Bu yazı tipi **SIL Open Font License 1.1 (OFL)** altında lisanslanmıştır; tam lisans metni `crates/core/assets/rubik/OFL.txt` dosyasında yer alır.
+Web arayüzünde ve `larkcia` düzenindeki klip başlıklarında gömülü **Rubik** değişken yazı tipi (`crates/core/assets/rubik/Rubik-wght.ttf`, The Rubik Project Authors) kullanılmaktadır. Bu yazı tipi **SIL Open Font License 1.1 (OFL)** altında lisanslanmıştır; tam lisans metni `crates/core/assets/rubik/OFL.txt` dosyasında yer alır.

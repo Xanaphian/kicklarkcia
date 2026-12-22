@@ -768,14 +768,14 @@ async fn end_to_end_fake_gemini_lavfi_ffprobe_and_recut() {
         format!("{}.mp4", processed.id)
     );
 
-    // Verify resulting clip with real ffprobe
+    // Verify resulting clip with real ffprobe (default layout is now `wide`)
     let clips = core.list_clips(Some(processed.id)).unwrap();
     assert_eq!(clips.len(), 1);
     let clip = &clips[0];
     assert_eq!(clip.title, "Sohbette Kahkaha Tufanı");
     assert_eq!(clip.score, 92);
     assert!(clip.cut_done);
-    assert_eq!(clip.layout, ClipLayout::Larkcia);
+    assert_eq!(clip.layout, ClipLayout::Wide);
 
     let clip_path = core.clip_file_path(clip.id).unwrap();
     assert!(clip_path.exists());
@@ -786,12 +786,13 @@ async fn end_to_end_fake_gemini_lavfi_ffprobe_and_recut() {
 
     let media = FfmpegMedia::new(&ToolPaths::default());
     let probed = media.probe(&clip_path).await.expect("ffprobe clip");
-    assert_eq!(probed.width, 1080);
-    assert_eq!(probed.height, 1920);
+    assert_eq!(probed.width, 1280);
+    assert_eq!(probed.height, 720);
     assert_eq!(probed.video_codec.as_deref(), Some("h264"));
     assert_eq!(probed.pix_fmt.as_deref(), Some("yuv420p"));
     assert_eq!(probed.audio_codec.as_deref(), Some("aac"));
     assert!(probed.has_audio);
+    assert!(media.first_frame_is_keyframe(&clip_path).await.unwrap());
 
     // Verify progress events were broadcast
     assert!(progress_rx.try_recv().is_ok());

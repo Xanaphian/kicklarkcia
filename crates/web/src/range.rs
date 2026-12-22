@@ -233,8 +233,173 @@ pub async fn stream_mp4_file(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// Builds a safe `Content-Disposition: attachment` header with both an ASCII fallback
-/// (`filename="..."`) and an RFC 5987 UTF-8 filename (`filename*=UTF-8''...`).
+/// Streams a JPEG image file from disk for `GET` and `HEAD`.
+pub async fn stream_jpeg_file(
+    path: &Path,
+    method: &Method,
+    cache_control: &'static str,
+) -> Response {
+    let file = match File::open(path).await {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (
+                StatusCode::NOT_FOUND,
+                [(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/json; charset=utf-8"),
+                )],
+                json!({ "error": "Görsel dosyası diskte bulunamadı." }).to_string(),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/json; charset=utf-8"),
+                )],
+                json!({ "error": "Görsel dosyası açılamadı." }).to_string(),
+            )
+                .into_response();
+        }
+    };
+
+    let metadata = match file.metadata().await {
+        Ok(m) => m,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/json; charset=utf-8"),
+                )],
+                json!({ "error": "Görsel dosya boyutu okunamadı." }).to_string(),
+            )
+                .into_response();
+        }
+    };
+
+    let file_size = metadata.len();
+    let body = if *method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from_stream(ReaderStream::new(file))
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "image/jpeg")
+        .header(CONTENT_LENGTH, file_size.to_string())
+        .header(CACHE_CONTROL, cache_control)
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Formats a Unix timestamp (seconds) as `YYYY-MM-DD` in UTC.
+pub fn format_utc_date(timestamp_sec: i64) -> String {
+    // Civil-from-days algorithm (Howard Hinnant), valid for all reasonable Unix timestamps.
+    let days = timestamp_sec.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// Builds a Windows-safe download filename:
+/// `<channel>-<date>-<title slug>.mp4` (or `...-payli.mp4` when `padded` is true).
+/// Turkish characters are transliterated to ASCII.
+pub fn build_clip_download_filename(
+    clip_id: i64,
+    channel: &str,
+    timestamp_sec: i64,
+    title: &str,
+    padded: bool,
+) -> String {
+    let ch_slug = transliterate_slug(channel, 32);
+    let ch = if ch_slug.is_empty() || is_windows_reserved_name(&ch_slug) {
+        "kick".to_string()
+    } else {
+        ch_slug
+    };
+    let date = format_utc_date(timestamp_sec);
+    let title_slug_raw = transliterate_slug(title, 60);
+    let title_slug = if title_slug_raw.is_empty() || is_windows_reserved_name(&title_slug_raw) {
+        format!("klip-{clip_id}")
+    } else {
+        title_slug_raw
+    };
+    if padded {
+        format!("{ch}-{date}-{title_slug}-payli.mp4")
+    } else {
+        format!("{ch}-{date}-{title_slug}.mp4")
+    }
+}
+
+/// Builds a safe `Content-Disposition: attachment` header for clip or padded-source downloads.
+pub fn build_clip_download_disposition(
+    clip_id: i64,
+    channel: &str,
+    timestamp_sec: i64,
+    title: &str,
+    padded: bool,
+) -> String {
+    let filename = build_clip_download_filename(clip_id, channel, timestamp_sec, title, padded);
+    format!("attachment; filename=\"{filename}\"; filename*=UTF-8''{filename}")
+}
+
+fn transliterate_slug(input: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_dash = true;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        let mapped: Option<char> = match ch {
+            'ç' | 'Ç' => Some('c'),
+            'ğ' | 'Ğ' => Some('g'),
+            'ı' | 'İ' => Some('i'),
+            'I' => {
+                if chars.peek() == Some(&'\u{0307}') {
+                    chars.next();
+                }
+                Some('i')
+            }
+            'ö' | 'Ö' => Some('o'),
+            'ş' | 'Ş' => Some('s'),
+            'ü' | 'Ü' => Some('u'),
+            c if c.is_ascii_alphanumeric() => Some(c.to_ascii_lowercase()),
+            _ => None,
+        };
+
+        match mapped {
+            Some(c) => {
+                out.push(c);
+                prev_dash = false;
+            }
+            None => {
+                if !prev_dash {
+                    out.push('-');
+                    prev_dash = true;
+                }
+            }
+        }
+    }
+
+    let trimmed = out.trim_matches('-');
+    if trimmed.len() <= max_len {
+        return trimmed.to_string();
+    }
+    trimmed[..max_len].trim_end_matches('-').to_string()
+}
+
+/// Legacy title-only helper kept for backwards compatibility with internal unit tests.
 pub fn build_content_disposition(clip_id: i64, title: &str) -> String {
     let utf8_stem = sanitize_utf8_stem(title, clip_id);
     let ascii_stem = sanitize_ascii_stem(&utf8_stem, clip_id);
@@ -461,6 +626,35 @@ mod tests {
         // UTF-8 encoding of 'Ç' (C3 87) and 'ş' (C5 9F) must appear in filename*
         assert!(cd.contains("%C3%87ok"));
         assert!(cd.contains("%C5%9Fa%C5%9F%C4%B1rd%C4%B1"));
+    }
+
+    #[test]
+    fn clip_download_filename_transliterates_turkish_and_is_windows_safe() {
+        // 1730000000 == 2024-10-27T03:33:20Z
+        let name = build_clip_download_filename(
+            7,
+            "larkcia",
+            1_730_000_000,
+            "Çok komik \"anlar\" / ../test\r\nŞAŞIRDI İĞÜÖÇ!",
+            false,
+        );
+        assert_eq!(
+            name,
+            "larkcia-2024-10-27-cok-komik-anlar-test-sasirdi-iguoc.mp4"
+        );
+        assert!(!name.contains(".."));
+        assert!(!name.contains('/'));
+        assert!(!name.contains('\\'));
+
+        let padded =
+            build_clip_download_filename(7, "larkcia", 1_730_000_000, "Siyah Giyme İşi", true);
+        assert_eq!(padded, "larkcia-2024-10-27-siyah-giyme-isi-payli.mp4");
+
+        let reserved = build_clip_download_filename(42, "larkcia", 1_730_000_000, "CON", false);
+        assert_eq!(reserved, "larkcia-2024-10-27-klip-42.mp4");
+
+        let empty = build_clip_download_filename(9, "larkcia", 1_730_000_000, "///...", true);
+        assert_eq!(empty, "larkcia-2024-10-27-klip-9-payli.mp4");
     }
 
     #[test]

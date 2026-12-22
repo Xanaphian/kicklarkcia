@@ -196,16 +196,16 @@ impl Database {
             ],
         )?;
 
-        // One-time migration: switch settings rows that still hold the untouched old default 'blur'
-        // to the new default layout 'larkcia'. Explicit later saves of 'blur' are preserved because
-        // user_version is bumped to 2.
+        // One-time migration: switch settings rows that still hold an untouched former default
+        // ('blur' or 'larkcia') to the new default layout 'wide'. Explicit later saves of
+        // 'blur' or 'larkcia' are preserved because user_version is bumped to 3.
         let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if user_version < 2 {
+        if user_version < 3 {
             conn.execute(
-                "UPDATE settings SET default_layout = 'larkcia' WHERE id = 1 AND default_layout = 'blur'",
+                "UPDATE settings SET default_layout = 'wide' WHERE id = 1 AND default_layout IN ('blur', 'larkcia')",
                 [],
             )?;
-            conn.execute_batch("PRAGMA user_version = 2;")?;
+            conn.execute_batch("PRAGMA user_version = 3;")?;
         }
 
         Ok(())
@@ -225,7 +225,7 @@ impl Database {
             [],
             |row| {
                 let layout_str: String = row.get(5)?;
-                let layout = ClipLayout::parse(&layout_str).unwrap_or(ClipLayout::Larkcia);
+                let layout = ClipLayout::parse(&layout_str).unwrap_or(ClipLayout::Wide);
                 let backend_str: String = row.get(10)?;
                 let analysis_backend =
                     AnalysisBackend::parse(&backend_str).unwrap_or(AnalysisBackend::Agy);
@@ -1070,6 +1070,37 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_clip_section_only(
+        &self,
+        clip_id: i64,
+        section_start_sec: f64,
+        section_end_sec: f64,
+    ) -> Result<Clip> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "
+            UPDATE clips SET
+                section_start_sec = ?1,
+                section_end_sec = ?2,
+                updated_at = ?3
+            WHERE id = ?4
+            ",
+            params![section_start_sec, section_end_sec, now, clip_id],
+        )?;
+        conn.query_row(
+            "
+            SELECT id, recording_id, start_sec, end_sec, title, reason, score,
+                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+            FROM clips
+            WHERE id = ?1
+            ",
+            params![clip_id],
+            map_clip_row,
+        )
+        .map_err(CoreError::from)
+    }
+
     pub fn mark_clip_cut_done(&self, clip_id: i64) -> Result<()> {
         let conn = self.lock()?;
         let now = Utc::now().timestamp();
@@ -1078,6 +1109,36 @@ impl Database {
             params![now, clip_id],
         )?;
         Ok(())
+    }
+
+    pub fn mark_clip_cut_done_with_start(&self, clip_id: i64, real_start_sec: f64) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE clips SET start_sec = ?1, cut_done = 1, updated_at = ?2 WHERE id = ?3",
+            params![real_start_sec, now, clip_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_clip_title_only(&self, clip_id: i64, title: &str) -> Result<Clip> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE clips SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![title, now, clip_id],
+        )?;
+        conn.query_row(
+            "
+            SELECT id, recording_id, start_sec, end_sec, title, reason, score,
+                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+            FROM clips
+            WHERE id = ?1
+            ",
+            params![clip_id],
+            map_clip_row,
+        )
+        .map_err(CoreError::from)
     }
 
     pub fn mark_recording_done(&self, recording_id: i64, message: &str) -> Result<()> {
@@ -1484,7 +1545,8 @@ mod tests {
     }
 
     #[test]
-    fn migrates_old_default_blur_to_larkcia_once_and_preserves_later_blur_choice() {
+    fn migrates_old_defaults_blur_and_larkcia_to_wide_once_and_preserves_later_choices() {
+        // 1. Legacy v1 DB with 'blur' -> migrates to 'wide'; existing clip keeps 'blur'
         let dir = tempfile::TempDir::new().unwrap();
         let db_path = dir.path().join("legacy_blur.db");
 
@@ -1511,10 +1573,9 @@ mod tests {
             .unwrap();
         }
 
-        // First open migrates untouched old default 'blur' -> 'larkcia'
         let db = Database::open(&db_path).expect("open legacy blur DB");
         let mut settings = db.get_settings().unwrap();
-        assert_eq!(settings.default_layout, ClipLayout::Larkcia);
+        assert_eq!(settings.default_layout, ClipLayout::Wide);
 
         // If user explicitly chooses 'blur' afterwards, reopening preserves 'blur'
         settings.default_layout = ClipLayout::Blur;
@@ -1525,6 +1586,45 @@ mod tests {
         assert_eq!(
             reopened.get_settings().unwrap().default_layout,
             ClipLayout::Blur
+        );
+
+        // 2. v2 DB with untouched 'larkcia' -> migrates to 'wide'; later 'larkcia' choice preserved
+        let db_path2 = dir.path().join("legacy_larkcia.db");
+        {
+            let conn = Connection::open(&db_path2).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    channel TEXT NOT NULL,
+                    poll_interval_sec INTEGER NOT NULL,
+                    gemini_model TEXT NOT NULL,
+                    min_clip_sec INTEGER NOT NULL,
+                    max_clip_sec INTEGER NOT NULL,
+                    default_layout TEXT NOT NULL,
+                    cam_x REAL NOT NULL,
+                    cam_y REAL NOT NULL,
+                    cam_w REAL NOT NULL,
+                    cam_h REAL NOT NULL
+                );
+                INSERT INTO settings VALUES (1, 'larkcia', 180, 'gemini-3.8-flash', 15, 90, 'larkcia', 0.72, 0.04, 0.26, 0.30);
+                PRAGMA user_version = 2;
+                ",
+            )
+            .unwrap();
+        }
+
+        let db2 = Database::open(&db_path2).expect("open v2 larkcia DB");
+        let mut settings2 = db2.get_settings().unwrap();
+        assert_eq!(settings2.default_layout, ClipLayout::Wide);
+        settings2.default_layout = ClipLayout::Larkcia;
+        db2.save_settings(&settings2).unwrap();
+        drop(db2);
+
+        let reopened2 = Database::open(&db_path2).expect("reopen v2 DB");
+        assert_eq!(
+            reopened2.get_settings().unwrap().default_layout,
+            ClipLayout::Larkcia
         );
     }
 }
