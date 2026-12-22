@@ -369,7 +369,7 @@ async fn wide_exact_recut_title_only_mtime_no_download_and_thumbs_cleanup() {
     cfg.section_margin_sec = 3.0;
     let core = CoreService::with_dependencies(cfg, kick.clone(), plenty_disk()).unwrap();
 
-    // Clip [5.3, 9.3] -> section [2.3, 12.3] (10s section with 2s GOP)
+    // Clip [5.3, 9.3] -> margins from 0.3 to 12.3, stored from the keyframe at 0 (2s GOP)
     let (_rec_id, clips) = seed_recording_and_clips(
         &data_dir,
         "11111111-1111-4111-8111-111111111111",
@@ -392,10 +392,14 @@ async fn wide_exact_recut_title_only_mtime_no_download_and_thumbs_cleanup() {
 
     let after_auto = core.get_clip(clip_id).unwrap().unwrap();
     assert_eq!(after_auto.layout, ClipLayout::Wide);
-    // Relative start in section [2.3, 12.3] was 3.0s -> snaps to 2.0s -> real start = 4.3s!
+    let section_start = after_auto.section_start_sec.unwrap();
+    assert!(section_start.abs() < 0.05, "{section_start}");
+    // The full margin is there although the clip itself moved to an earlier keyframe
+    assert!(core.is_clip_source_ready(&after_auto, Some(14.0)));
+    // Keyframes lie at 2, 4, 6 s of the recording -> the clip starts at 4.0
     assert!(
-        (after_auto.start_sec - 4.3).abs() < 0.1,
-        "expected snapped real start ~4.3, got {}",
+        (after_auto.start_sec - 4.0).abs() < 0.05,
+        "expected snapped real start ~4.0, got {}",
         after_auto.start_sec
     );
     assert!((after_auto.end_sec - 9.3).abs() < 0.01);
@@ -435,7 +439,7 @@ async fn wide_exact_recut_title_only_mtime_no_download_and_thumbs_cleanup() {
         )
     );
 
-    // Exact recut inside the stored section [2.3, 12.3] -> NO new download!
+    // Exact recut inside the stored section [0.0, 12.3] -> NO new download!
     let saw_progress = Arc::new(Mutex::new(Vec::<f64>::new()));
     let sp = saw_progress.clone();
     let recut = core
@@ -568,10 +572,10 @@ async fn old_clip_with_5s_margins_prepare_fetches_wider_section_leaving_clip_unc
     let before = core.get_clip(clip_id).unwrap().unwrap();
     assert!(!core.is_clip_source_ready(&before, Some(30.0)));
 
-    // Prepare fetches the wider [2.0, 27.0] section without touching clip data or clip file!
+    // Prepare fetches the wider [2.0, 27.0] section (plus 4s of lead, here cut off at 0) without touching clip data or clip file!
     let updated = core.prepare_clip_source(clip_id, None, None).await.unwrap();
     assert_eq!(kick.section_calls().len(), 1);
-    assert!((kick.section_calls()[0].0 - 2.0).abs() < 0.01);
+    assert!(kick.section_calls()[0].0.abs() < 0.01);
     assert!((kick.section_calls()[0].1 - 27.0).abs() < 0.01);
 
     assert!(core.is_clip_source_ready(&updated, Some(30.0)));
@@ -580,7 +584,8 @@ async fn old_clip_with_5s_margins_prepare_fetches_wider_section_leaving_clip_unc
     assert_eq!(updated.title, "Eski Dikey Klip");
     assert_eq!(updated.layout, ClipLayout::Larkcia);
     assert!((updated.focus_x - 0.42).abs() < 1e-6);
-    assert_eq!(updated.section_start_sec, Some(2.0));
+    // The fake download has a keyframe every 5s, so the stored file begins at the one at 0
+    assert!((0.0..=2.0).contains(&updated.section_start_sec.unwrap()));
     assert_eq!(updated.section_end_sec, Some(27.0));
     assert_eq!(tokio::fs::read(&clip_path).await.unwrap(), sentinel);
 

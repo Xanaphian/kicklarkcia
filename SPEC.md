@@ -50,6 +50,9 @@ tek yayın işlenir.
      (kaydın sınırlarında kısalır). Aynı anda en fazla 3 indirme.
    - Otomatik klip yeniden kodlanmadan kopyalanır (`-c copy`), başlangıç en yakın önceki
      anahtar kareye çekilir (Kick'te 2 sn'de bir) ve gerçek başlangıç kaydedilir.
+   - Ses ve görüntü dosyanın sıfırıncı saniyesinde birlikte başlar. Baştaki fazlalık MP4 düzenleme
+     listesiyle (edit list) gizlenmez: bazı programlar bu listeyi okumaz ve ses kayar. Bunun için
+     bölüm 4 sn erken indirilir, anahtar kareden kesilir. `tests/av_sync.rs` bunu denetler.
    - Kullanıcı başlangıç/bitişi değiştirince tam yerinden kesilir (x264). Aralık payın
      içindeyse Kick'ten yeniden indirilmez.
    - İki indirme: "Klibi indir" (seçili aralık) ve "Paylı indir" (30 sn paylarla).

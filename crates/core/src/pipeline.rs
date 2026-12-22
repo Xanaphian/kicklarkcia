@@ -34,6 +34,11 @@ use crate::settings::{validate_clip_times, validate_focus_x, AnalysisBackend, Se
 pub const DEFAULT_SECTION_MARGIN_SEC: f64 = 30.0;
 pub const MAX_PARALLEL_SECTION_DOWNLOADS: usize = 3;
 const SECTION_DURATION_TOLERANCE_SEC: f64 = 2.0;
+/// Extra seconds downloaded before a section, so that a keyframe with sound is available at or
+/// before the wanted start and the stored file can begin exactly there.
+const SECTION_LEAD_SEC: f64 = 4.0;
+/// Distance between keyframes in Kick recordings.
+const KEYFRAME_ROOM_SEC: f64 = 2.0;
 
 pub type RecutProgressFn = Box<dyn FnMut(f64, String) + Send>;
 
@@ -423,22 +428,24 @@ impl CoreService {
 
         let settings = self.db.get_settings()?;
         let source_video_path = self.video_path_for_id(recording.id);
-        let (tmp_section_path, sec_info) =
+        let (tmp_section_path, sec_info, sec_start) =
             if settings.full_hd_download && source_video_path.exists() {
                 let work_dir = self.work_dir_for_id(recording.id);
                 tokio::fs::create_dir_all(&work_dir).await?;
                 let nonce = self.recut_nonce.fetch_add(1, Ordering::Relaxed);
                 let tmp = work_dir.join(format!("prepare_{clip_id}_{nonce}.tmp.mp4"));
-                self.media
-                    .slice_section_faststart(
-                        &source_video_path,
-                        &tmp,
-                        sec_start,
-                        (sec_end - sec_start).max(0.5),
-                    )
-                    .await?;
+                let source_info = self.media.probe(&source_video_path).await?;
+                let actual_start = slice_section(
+                    &self.media,
+                    &source_video_path,
+                    &source_info,
+                    &tmp,
+                    sec_start,
+                    sec_end,
+                )
+                .await?;
                 let info = self.media.probe(&tmp).await?;
-                (tmp, info)
+                (tmp, info, actual_start)
             } else {
                 self.fetch_and_verify_section(&recording, clip.id, sec_start, sec_end)
                     .await?
@@ -637,16 +644,15 @@ impl CoreService {
                     Some(info.duration_sec),
                     self.section_margin_sec,
                 );
-                if self
-                    .media
-                    .slice_section_faststart(
-                        &source_path,
-                        &section_path,
-                        sec_start,
-                        (sec_end - sec_start).max(0.5),
-                    )
-                    .await
-                    .is_ok()
+                if let Ok(sec_start) = slice_section(
+                    &self.media,
+                    &source_path,
+                    &info,
+                    &section_path,
+                    sec_start,
+                    sec_end,
+                )
+                .await
                 {
                     if let Ok(sec_info) = self.media.probe(&section_path).await {
                         let _ = self
@@ -753,7 +759,7 @@ impl CoreService {
             video_duration,
             self.section_margin_sec,
         );
-        let (tmp_section_path, sec_info) = self
+        let (tmp_section_path, sec_info, sec_start) = self
             .fetch_and_verify_section(&recording, clip.id, sec_start, sec_end)
             .await?;
 
@@ -1389,28 +1395,29 @@ impl CoreService {
                 // Slice a padded faststart section locally so /source, /thumb, /strip, and "Paylı indir" work.
                 let section_path = self.section_path_for_id(clip.id);
                 let (sec_start, sec_end) = compute_padded_section_range(
-                    clip.start_sec,
+                    automatic_section_anchor(&clip),
                     clip.end_sec,
                     Some(source_info.duration_sec),
                     self.section_margin_sec,
                 );
-                let sec_info = match self
-                    .media
-                    .slice_section_faststart(
-                        source_path,
-                        &section_path,
-                        sec_start,
-                        (sec_end - sec_start).max(0.5),
-                    )
-                    .await
+                let (sec_info, sec_start) = match slice_section(
+                    &self.media,
+                    source_path,
+                    source_info,
+                    &section_path,
+                    sec_start,
+                    sec_end,
+                )
+                .await
                 {
-                    Ok(()) => {
-                        self.db.update_clip_section(clip.id, sec_start, sec_end)?;
-                        self.media.probe(&section_path).await.ok()
+                    Ok(actual_start) => {
+                        self.db
+                            .update_clip_section(clip.id, actual_start, sec_end)?;
+                        (self.media.probe(&section_path).await.ok(), actual_start)
                     }
                     Err(err) => {
                         warn!(clip_id = clip.id, error = %err, "Yerel paylı bölüm kesilemedi");
-                        None
+                        (None, sec_start)
                     }
                 };
 
@@ -1492,17 +1499,17 @@ impl CoreService {
                     None => {
                         let usable_prefetched = match prefetched_for_this {
                             Some(prefetched) => match prefetched.result {
-                                Ok((tmp_section, sec_info)) => {
+                                Ok((tmp_section, sec_info, actual_start)) => {
                                     let covers_current = clip.start_sec + 1e-3
                                         >= prefetched.sec_start
                                         && clip.end_sec <= prefetched.sec_end + 1e-3
-                                        && (clip.end_sec - prefetched.sec_start)
+                                        && (clip.end_sec - actual_start)
                                             <= sec_info.duration_sec + 0.5;
                                     if covers_current {
                                         Some((
                                             tmp_section,
                                             sec_info,
-                                            prefetched.sec_start,
+                                            actual_start,
                                             prefetched.sec_end,
                                         ))
                                     } else {
@@ -1526,7 +1533,7 @@ impl CoreService {
                                         CoreError::Internal("İndirme semaforu kapandı.".to_string())
                                     })?;
                                 let (sec_start, sec_end) = compute_padded_section_range(
-                                    clip.start_sec,
+                                    automatic_section_anchor(&clip),
                                     clip.end_sec,
                                     latest_rec.duration_sec,
                                     self.section_margin_sec,
@@ -1539,7 +1546,7 @@ impl CoreService {
                                         sec_end,
                                     )
                                     .await;
-                                let (tmp_section, sec_info) = match res {
+                                let (tmp_section, sec_info, sec_start) = match res {
                                     Ok(v) => v,
                                     Err(err) => {
                                         prefetch_pool.abort_all().await;
@@ -1664,7 +1671,7 @@ impl CoreService {
             }
 
             let (sec_start, sec_end) = compute_padded_section_range(
-                clip.start_sec,
+                automatic_section_anchor(&clip),
                 clip.end_sec,
                 recording.duration_sec,
                 self.section_margin_sec,
@@ -1831,7 +1838,7 @@ impl CoreService {
         clip_id: i64,
         section_start: f64,
         section_end: f64,
-    ) -> Result<(PathBuf, MediaInfo)> {
+    ) -> Result<(PathBuf, MediaInfo, f64)> {
         let work_dir = self.work_dir_for_id(recording.id);
         fetch_and_verify_section_inner(
             &*self.kick,
@@ -1937,7 +1944,7 @@ impl CoreService {
 struct PrefetchedSection {
     sec_start: f64,
     sec_end: f64,
-    result: Result<(PathBuf, MediaInfo)>,
+    result: Result<(PathBuf, MediaInfo, f64)>,
 }
 
 struct PendingPrefetch {
@@ -1999,7 +2006,7 @@ impl PrefetchPool {
 
 async fn cleanup_prefetched_temp(prefetched: Option<PrefetchedSection>) {
     if let Some(PrefetchedSection {
-        result: Ok((tmp_path, _)),
+        result: Ok((tmp_path, _, _)),
         ..
     }) = prefetched
     {
@@ -2021,6 +2028,29 @@ fn wrap_encode_progress(
     }))
 }
 
+/// Cuts a padded section out of `source` and returns where it really starts in `source`: the last
+/// keyframe at or before `start_sec` (lossless), or `start_sec` itself if it had to be re-encoded.
+async fn slice_section(
+    media: &FfmpegMedia,
+    source: &Path,
+    source_info: &MediaInfo,
+    dest: &Path,
+    start_sec: f64,
+    end_sec: f64,
+) -> Result<f64> {
+    let tmp = dest.with_extension("cut.tmp.mp4");
+    media
+        .cut_wide_auto(
+            source,
+            source_info,
+            &tmp,
+            dest,
+            start_sec,
+            end_sec.max(start_sec + 0.5),
+        )
+        .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_and_verify_section_inner(
     kick: &dyn KickClient,
@@ -2032,15 +2062,16 @@ async fn fetch_and_verify_section_inner(
     clip_id: i64,
     section_start: f64,
     section_end: f64,
-) -> Result<(PathBuf, MediaInfo)> {
-    let expected_dur = (section_end - section_start).max(0.1);
+) -> Result<(PathBuf, MediaInfo, f64)> {
+    let download_start = (section_start - SECTION_LEAD_SEC).max(0.0);
+    let expected_dur = (section_end - download_start).max(0.1);
     tokio::fs::create_dir_all(work_dir).await?;
 
     for attempt in 0..=1 {
         let nonce = recut_nonce.fetch_add(1, Ordering::Relaxed);
         let raw_tmp_path = work_dir.join(format!("section_{clip_id}_{nonce}.raw.mp4"));
 
-        kick.download_section(channel, kick_id, section_start, section_end, &raw_tmp_path)
+        kick.download_section(channel, kick_id, download_start, section_end, &raw_tmp_path)
             .await?;
 
         if !raw_tmp_path.exists() {
@@ -2065,21 +2096,31 @@ async fn fetch_and_verify_section_inner(
             }
         };
 
-        let diff = (info.duration_sec - expected_dur).abs();
-        if diff <= SECTION_DURATION_TOLERANCE_SEC {
-            // Remux with -c copy -movflags +faststart so browser seeking is instant.
-            let faststart_path = work_dir.join(format!("section_{clip_id}_{nonce}.fast.mp4"));
-            match media.remux_faststart(&raw_tmp_path, &faststart_path).await {
-                Ok(()) => {
+        // The file may start late, but not after the wanted start, and must reach the wanted end.
+        let starts_in_time = info.start_sec <= section_start - download_start + 0.5;
+        let diff = (info.end_sec() - expected_dur).abs();
+        if starts_in_time && diff <= SECTION_DURATION_TOLERANCE_SEC {
+            let final_path = work_dir.join(format!("section_{clip_id}_{nonce}.mp4"));
+            match slice_section(
+                media,
+                &raw_tmp_path,
+                &info,
+                &final_path,
+                section_start - download_start,
+                (section_end - download_start).min(info.end_sec()),
+            )
+            .await
+            {
+                Ok(rel_start) => {
                     let _ = tokio::fs::remove_file(&raw_tmp_path).await;
-                    let final_info = media.probe(&faststart_path).await.unwrap_or(info);
-                    return Ok((faststart_path, final_info));
+                    let final_info = media.probe(&final_path).await?;
+                    return Ok((final_path, final_info, download_start + rel_start));
                 }
                 Err(err) => {
-                    let _ = tokio::fs::remove_file(&faststart_path).await;
+                    let _ = tokio::fs::remove_file(&final_path).await;
                     let _ = tokio::fs::remove_file(&raw_tmp_path).await;
                     if attempt == 0 {
-                        warn!(clip_id, error = %err, "Bölüm faststart remux başarısız, tekrar indiriliyor");
+                        warn!(clip_id, error = %err, "Bölüm hazırlanamadı, tekrar indiriliyor");
                         continue;
                     }
                     return Err(err);
@@ -2107,6 +2148,16 @@ async fn fetch_and_verify_section_inner(
     Err(CoreError::Internal(
         "1080p klip bölümü indirilemedi.".to_string(),
     ))
+}
+
+/// An automatic 16:9 clip may begin on a keyframe up to [`KEYFRAME_ROOM_SEC`] before its start;
+/// the margin is counted from there so that the full margin is still there after the cut.
+fn automatic_section_anchor(clip: &Clip) -> f64 {
+    if clip.layout == ClipLayout::Wide {
+        (clip.start_sec - KEYFRAME_ROOM_SEC).max(0.0)
+    } else {
+        clip.start_sec
+    }
 }
 
 pub fn compute_padded_section_range(

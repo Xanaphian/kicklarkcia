@@ -19,12 +19,18 @@ pub const FILMSTRIP_TILE_WIDTH: u32 = 160;
 pub const FILMSTRIP_TILE_HEIGHT: u32 = 90;
 pub const THUMB_WIDTH: u32 = 640;
 
+const KEYFRAME_SEEK_NUDGE_SEC: f64 = 0.1;
+const COPY_LENGTH_TOLERANCE_SEC: f64 = 0.35;
+const COPY_START_TOLERANCE_SEC: f64 = 0.1;
+
 static MEDIA_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 pub type EncodeProgressFn = Box<dyn FnMut(f64) + Send>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaInfo {
+    /// First timestamp; above zero for downloads that start late.
+    pub start_sec: f64,
     pub duration_sec: f64,
     pub width: u32,
     pub height: u32,
@@ -33,6 +39,13 @@ pub struct MediaInfo {
     pub audio_codec: Option<String>,
     pub pix_fmt: Option<String>,
     pub fps: Option<f64>,
+}
+
+impl MediaInfo {
+    /// Last timestamp of the file.
+    pub fn end_sec(&self) -> f64 {
+        self.start_sec + self.duration_sec
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -346,84 +359,6 @@ impl FfmpegMedia {
         Ok(())
     }
 
-    /// Remuxes an MP4 with `-c copy -movflags +faststart` using temp-file + atomic rename.
-    pub async fn remux_faststart(&self, input: &Path, final_dest: &Path) -> Result<()> {
-        if let Some(parent) = final_dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let tmp_dest = temp_sibling_mp4(final_dest);
-
-        let args: Vec<OsString> = vec![
-            "-y".into(),
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-i".into(),
-            input.as_os_str().to_os_string(),
-            "-c".into(),
-            "copy".into(),
-            "-movflags".into(),
-            "+faststart".into(),
-            "-f".into(),
-            "mp4".into(),
-            tmp_dest.as_os_str().to_os_string(),
-        ];
-
-        let out = run_command_capture(&self.ffmpeg_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
-        if !out.success {
-            let _ = tokio::fs::remove_file(&tmp_dest).await;
-            return Err(classify_ffmpeg_error(out.status_code, &out.stderr_tail));
-        }
-
-        tokio::fs::rename(&tmp_dest, final_dest).await?;
-        Ok(())
-    }
-
-    /// Slices a padded section locally from a full source recording with `-c copy -movflags +faststart`.
-    pub async fn slice_section_faststart(
-        &self,
-        source: &Path,
-        final_dest: &Path,
-        start_sec: f64,
-        duration_sec: f64,
-    ) -> Result<()> {
-        if let Some(parent) = final_dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let tmp_dest = temp_sibling_mp4(final_dest);
-
-        let args: Vec<OsString> = vec![
-            "-y".into(),
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-ss".into(),
-            format!("{start_sec:.3}").into(),
-            "-i".into(),
-            source.as_os_str().to_os_string(),
-            "-t".into(),
-            format!("{duration_sec:.3}").into(),
-            "-c".into(),
-            "copy".into(),
-            "-avoid_negative_ts".into(),
-            "make_zero".into(),
-            "-movflags".into(),
-            "+faststart".into(),
-            "-f".into(),
-            "mp4".into(),
-            tmp_dest.as_os_str().to_os_string(),
-        ];
-
-        let out = run_command_capture(&self.ffmpeg_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
-        if !out.success {
-            let _ = tokio::fs::remove_file(&tmp_dest).await;
-            return Err(classify_ffmpeg_error(out.status_code, &out.stderr_tail));
-        }
-
-        tokio::fs::rename(&tmp_dest, final_dest).await?;
-        Ok(())
-    }
-
     /// Finds the timestamp of the last video keyframe at or before `target_sec` using
     /// `ffprobe -skip_frame nokey` limited with `-read_intervals`.
     pub async fn find_last_keyframe_at_or_before(
@@ -538,7 +473,7 @@ impl FfmpegMedia {
                 .is_some_and(|f| f.contains('K') || f.contains('k')))
     }
 
-    /// Automatic cut in `wide`: stream copy from the section starting at the last video
+    /// Lossless cut, also used for the stored sections: stream copy starting at the last video
     /// keyframe at or before `rel_start` (keeping `rel_end`). Falls back to a `wide` encode
     /// if the source is taller than 1080p, not h264/aac, or stream copy fails.
     /// Returns the actual relative start timestamp (seconds in `source`) of the produced clip.
@@ -568,8 +503,16 @@ impl FfmpegMedia {
                 .find_last_keyframe_at_or_before(source, rel_start)
                 .await;
             let snapped_start = match kf_res {
-                Ok(Some(kf)) => kf.clamp(0.0, rel_start),
-                Ok(None) => 0.0,
+                Ok(Some(kf)) => kf.clamp(0.0, rel_start.max(0.0)),
+                Ok(None) if rel_start < KEYFRAME_SEEK_NUDGE_SEC => 0.0,
+                // The keyframe lies in a part of the source that players do not show.
+                Ok(None) => {
+                    return self
+                        .cut_wide_encode_fallback(
+                            source, info, tmp_dest, final_dest, rel_start, rel_end,
+                        )
+                        .await;
+                }
                 Err(err) => {
                     warn!(error = %err, "Anahtar kare bulunamadı, yeniden kodlamaya geçiliyor");
                     return self
@@ -580,20 +523,35 @@ impl FfmpegMedia {
                 }
             };
 
-            let len = (rel_end - snapped_start).max(0.1);
+            // Seeking just past the keyframe makes ffmpeg start on that keyframe; seeking exactly
+            // to it can land one keyframe earlier. Timestamps are then shifted to zero instead of
+            // hiding the lead-in behind an MP4 edit list: picture and sound have lead-ins of
+            // different length, so programs that ignore edit lists play them out of sync.
+            let len = (rel_end - snapped_start).max(0.2);
             let args: Vec<OsString> = vec![
                 "-y".into(),
                 "-hide_banner".into(),
                 "-loglevel".into(),
                 "error".into(),
+                // Downloads can start later than 0; without this `-ss` counts from their start.
+                "-seek_timestamp".into(),
+                "1".into(),
                 "-ss".into(),
-                format!("{snapped_start:.6}").into(),
+                format!("{:.6}", snapped_start + KEYFRAME_SEEK_NUDGE_SEC).into(),
                 "-i".into(),
                 source.as_os_str().to_os_string(),
                 "-t".into(),
-                format!("{len:.6}").into(),
+                format!("{:.6}", len - KEYFRAME_SEEK_NUDGE_SEC).into(),
+                "-map".into(),
+                "0:v:0".into(),
+                "-map".into(),
+                "0:a:0?".into(),
                 "-c".into(),
                 "copy".into(),
+                "-avoid_negative_ts".into(),
+                "make_zero".into(),
+                "-use_editlist".into(),
+                "0".into(),
                 "-movflags".into(),
                 "+faststart".into(),
                 "-f".into(),
@@ -603,10 +561,10 @@ impl FfmpegMedia {
 
             match run_command_capture(&self.ffmpeg_path, &args, DEFAULT_STDERR_TAIL_BYTES).await {
                 Ok(out) if out.success => {
-                    let valid = tokio::fs::metadata(tmp_dest)
+                    let valid = self
+                        .copy_is_in_sync(tmp_dest, info.has_audio, len)
                         .await
-                        .is_ok_and(|m| m.len() > 0)
-                        && self.probe(tmp_dest).await.is_ok();
+                        .unwrap_or(false);
                     if valid {
                         tokio::fs::rename(tmp_dest, final_dest).await?;
                         return Ok(snapped_start);
@@ -628,6 +586,49 @@ impl FfmpegMedia {
 
         self.cut_wide_encode_fallback(source, info, tmp_dest, final_dest, rel_start, rel_end)
             .await
+    }
+
+    /// Checks a stream copy: expected length, and picture and sound both starting at zero.
+    async fn copy_is_in_sync(&self, file: &Path, has_audio: bool, len: f64) -> Result<bool> {
+        if (self.probe(file).await?.duration_sec - len).abs() > COPY_LENGTH_TOLERANCE_SEC {
+            return Ok(false);
+        }
+        let streams: &[&str] = if has_audio { &["v:0", "a:0"] } else { &["v:0"] };
+        for stream in streams {
+            match self.first_stored_packet_sec(file, stream).await? {
+                Some(t) if t.abs() <= COPY_START_TOLERANCE_SEC => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Timestamp of the first packet stored for `stream`, including packets an edit list hides.
+    pub async fn first_stored_packet_sec(&self, file: &Path, stream: &str) -> Result<Option<f64>> {
+        let args: Vec<OsString> = vec![
+            "-v".into(),
+            "error".into(),
+            "-ignore_editlist".into(),
+            "1".into(),
+            "-select_streams".into(),
+            stream.into(),
+            "-read_intervals".into(),
+            "%+#1".into(),
+            "-show_entries".into(),
+            "packet=pts_time".into(),
+            "-of".into(),
+            "csv=p=0".into(),
+            "-i".into(),
+            file.as_os_str().to_os_string(),
+        ];
+        let out = run_command_capture(&self.ffprobe_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+        if !out.success {
+            return Err(classify_ffmpeg_error(out.status_code, &out.stderr_tail));
+        }
+        Ok(out
+            .stdout
+            .split([',', '\r', '\n'])
+            .find_map(|v| v.trim().parse().ok()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -690,6 +691,8 @@ impl FfmpegMedia {
         }
 
         args.extend([
+            OsString::from("-seek_timestamp"),
+            OsString::from("1"),
             OsString::from("-ss"),
             OsString::from(format!("{start_sec:.6}")),
             OsString::from("-i"),
@@ -707,23 +710,29 @@ impl FfmpegMedia {
             OsString::from("libx264"),
             OsString::from("-preset"),
             OsString::from("superfast"),
+            // Same keyframe distance as Kick, so later lossless cuts snap back 2 s at most.
+            OsString::from("-force_key_frames"),
+            OsString::from("expr:gte(t,n_forced*2)"),
             OsString::from("-crf"),
             OsString::from("18"),
             OsString::from("-pix_fmt"),
             OsString::from("yuv420p"),
+            // No B-frames and no edit list: both tracks really start at zero.
+            OsString::from("-bf"),
+            OsString::from("0"),
+            OsString::from("-use_editlist"),
+            OsString::from("0"),
         ]);
 
         if info.has_audio {
-            if info.audio_codec.as_deref() == Some("aac") || !cap_1080p {
-                args.extend([OsString::from("-c:a"), OsString::from("copy")]);
-            } else {
-                args.extend([
-                    OsString::from("-c:a"),
-                    OsString::from("aac"),
-                    OsString::from("-b:a"),
-                    OsString::from("128k"),
-                ]);
-            }
+            // A copied sound track can only be cut between packets and keeps the source's
+            // lead-in, so it is decoded and cut at the same instant as the picture.
+            args.extend([
+                OsString::from("-c:a"),
+                OsString::from("aac"),
+                OsString::from("-b:a"),
+                OsString::from("192k"),
+            ]);
         } else {
             args.push("-an".into());
         }
@@ -1002,6 +1011,8 @@ impl FfmpegMedia {
         }
 
         args.extend([
+            OsString::from("-seek_timestamp"),
+            OsString::from("1"),
             OsString::from("-ss"),
             OsString::from(format!("{start_sec:.3}")),
             OsString::from("-i"),
@@ -1043,6 +1054,11 @@ impl FfmpegMedia {
             OsString::from("20"),
             OsString::from("-pix_fmt"),
             OsString::from("yuv420p"),
+            // No B-frames and no edit list: both tracks really start at zero.
+            OsString::from("-bf"),
+            OsString::from("0"),
+            OsString::from("-use_editlist"),
+            OsString::from("0"),
             OsString::from("-movflags"),
             OsString::from("+faststart"),
             OsString::from("-f"),
@@ -1266,6 +1282,7 @@ struct FfprobeOutput {
 
 #[derive(Debug, Deserialize)]
 struct FfprobeFormat {
+    start_time: Option<String>,
     duration: Option<String>,
 }
 
@@ -1362,7 +1379,16 @@ fn parse_ffprobe_json(raw: &str) -> Result<MediaInfo> {
     let fps = parse_rational_fps(video.avg_frame_rate.as_deref())
         .or_else(|| parse_rational_fps(video.r_frame_rate.as_deref()));
 
+    let start_sec = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.start_time.as_deref())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(0.0);
+
     Ok(MediaInfo {
+        start_sec,
         duration_sec,
         width,
         height,

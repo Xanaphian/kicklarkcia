@@ -667,19 +667,22 @@ async fn e2e_agy_success_with_offsets_and_section_cutting() {
     let clips = core.list_clips(Some(done.id)).unwrap();
     assert_eq!(clips.len(), 1);
     let clip = &clips[0];
-    assert!(clip.start_sec >= 9.0 && clip.start_sec <= 14.01);
+    assert!(clip.start_sec >= 3.0 && clip.start_sec <= 14.01);
     assert!((clip.end_sec - 22.0).abs() < 0.01);
     assert_eq!(clip.layout, ClipLayout::Wide);
     assert!((clip.focus_x - 0.65).abs() < 0.01);
     assert!(clip.cut_done);
 
-    // Verify 1080p section was downloaded with 5s padding clamped to [0, 24] -> [9.0, 24.0]
+    // Verify 1080p section was downloaded with 5s padding clamped to [0, 24], counted from 2s
+    // before the clip (its start may move to a keyframe) -> [7.0, 24.0], plus 4s of lead so that
+    // the stored file can begin on a keyframe at or before 7.0
     let sections = kick.section_calls();
     assert_eq!(sections.len(), 1);
-    assert!((sections[0].0 - 9.0).abs() < 0.1);
+    assert!((sections[0].0 - 3.0).abs() < 0.1);
     assert!((sections[0].1 - 24.0).abs() < 0.5);
     assert!(core.section_file_path(clip.id).unwrap().exists());
-    assert!((clip.section_start_sec.unwrap() - 9.0).abs() < 0.1);
+    let section_start = clip.section_start_sec.unwrap();
+    assert!((3.0..=7.0).contains(&section_start), "{section_start}");
 
     // Verify real ffprobe on resulting wide clip (keeps source 640x360 h264/aac)
     let media = FfmpegMedia::new(&ToolPaths::default());
@@ -1109,7 +1112,9 @@ async fn section_reuse_refetch_sanity_check_and_delete_cleanup() {
     assert_eq!(done.status, RecordingStatus::Done);
     assert_eq!(kick.section_calls().len(), 2);
     let clip_after_cut = core.get_clip(clip_id).unwrap().unwrap();
-    assert_eq!(clip_after_cut.section_start_sec, Some(5.0));
+    // Starts on the last keyframe at or before 5.0, inside the 4s of lead
+    let section_start = clip_after_cut.section_start_sec.unwrap();
+    assert!((1.0..=5.0).contains(&section_start), "{section_start}");
     assert_eq!(clip_after_cut.section_end_sec, Some(25.0));
     let section_path = core.section_file_path(clip_id).unwrap();
     assert!(section_path.exists());
@@ -1158,7 +1163,7 @@ async fn section_reuse_refetch_sanity_check_and_delete_cleanup() {
         .edit_and_recut_clip(
             clip_id,
             ClipEdit {
-                start_sec: 1.0,
+                start_sec: 0.5,
                 end_sec: 24.0,
                 layout: ClipLayout::Blur,
                 focus_x: 0.5,
@@ -1959,7 +1964,7 @@ async fn step_cut_prefetches_next_section_and_reports_failed_prefetch_on_its_tur
             false,
             "public",
         )]);
-        // Clip 1 range [1,7] with 5s margin -> [0,12]; Clip 2 range [9,15] -> [4,20].
+        // Clip 1 range [1,7] with 5s margin -> [0,12]; Clip 2 range [14,20] -> [9,24], downloaded from 5.
         // Fail deterministically on clip 2's section (start >= 3.0) regardless of parallel scheduling order.
         kick.state.lock().unwrap().fail_section_starting_at_or_after = Some(3.0);
 
@@ -1990,8 +1995,8 @@ async fn step_cut_prefetches_next_section_and_reports_failed_prefetch_on_its_tur
                         focus_x: 0.5,
                     },
                     ClipCandidate {
-                        start_sec: 9.0,
-                        end_sec: 15.0,
+                        start_sec: 14.0,
+                        end_sec: 20.0,
                         title: "ruhum 50 kanka".to_string(),
                         reason: "r2".to_string(),
                         score: 85,
