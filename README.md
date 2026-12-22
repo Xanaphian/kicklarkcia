@@ -37,6 +37,8 @@ cargo run --release -p kicklarkcia-web
 
 Sunucu yalnızca yerel makinede (`127.0.0.1`) çalışır ve varsayılan olarak `http://127.0.0.1:4950` adresini dinler. Kapatmak için terminalde `Ctrl+C` tuşlarına basın.
 
+Windows'ta komut yazmadan açmak için, bir kez derledikten sonra `scripts/kick-klip.ps1` dosyasına masaüstü kısayolu yapılabilir. Site kapalıysa arka planda başlatır, açıksa yalnızca tarayıcıda gösterir. Bu şekilde açılan sitenin penceresi yoktur; bilgisayar kapanana kadar çalışır.
+
 ### Web arayüzü
 
 - **Klipler (`#/klipler`)**: Yayınlara göre gruplanmış 16:9 küçük resim ızgarası, yayın filtresi ve puan / yayın sırası sıralaması. Masaüstünde bir klibin üzerine gelindiğinde (veya klavye odağıyla) sessiz önizleme başlar; tıklayarak düzenleyici açılır.
