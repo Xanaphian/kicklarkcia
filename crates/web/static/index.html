@@ -106,7 +106,22 @@
               </div>
 
               <div class="form-field">
-                <label for="setting-model">Gemini modeli</label>
+                <label for="setting-backend">Analiz yöntemi</label>
+                <select id="setting-backend" name="analysis_backend" class="select-input">
+                  <option value="agy">Antigravity CLI (agy) — API anahtarı gerekmez</option>
+                  <option value="gemini_api">Gemini API (GEMINI_API_KEY gerekir)</option>
+                </select>
+                <span class="field-hint">Varsayılan: bilgisayarda oturumu açık agy CLI</span>
+              </div>
+
+              <div id="field-agy-model" class="form-field">
+                <label for="setting-agy-model">Antigravity modeli (isteğe bağlı)</label>
+                <input id="setting-agy-model" name="agy_model" type="text" class="text-input" autocomplete="off" placeholder="Varsayılan (boş bırakın)">
+                <span class="field-hint">Boş bırakılırsa agy varsayılan modeli kullanır (a-z, 0-9, '.', '-')</span>
+              </div>
+
+              <div id="field-gemini-model" class="form-field">
+                <label for="setting-model">Gemini API modeli</label>
                 <input id="setting-model" name="gemini_model" type="text" class="text-input" autocomplete="off" required>
                 <span class="field-hint">Örnek: gemini-3.8-flash</span>
               </div>
@@ -118,6 +133,14 @@
                   <option value="split">Bölünmüş: kamera + oyun (split)</option>
                 </select>
                 <span class="field-hint">Yeni klipler bu düzenle kesilir</span>
+              </div>
+
+              <div class="form-field form-field-checkbox">
+                <label class="checkbox-label" for="setting-full-hd">
+                  <input id="setting-full-hd" name="full_hd_download" type="checkbox" class="checkbox-input">
+                  <span>Tüm yayını 1080p indir</span>
+                </label>
+                <span class="field-hint">Kapalıyken analiz için yalnızca 360p iner; 1080p yalnızca kesilen klip aralıkları için indirilir.</span>
               </div>
 
               <div class="form-field">

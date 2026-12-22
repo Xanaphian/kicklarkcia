@@ -4,7 +4,7 @@ use tracing::warn;
 use crate::error::{CoreError, Result};
 use crate::models::ClipCandidate;
 
-pub const DEFAULT_CHUNK_DURATION_SEC: f64 = 45.0 * 60.0;
+pub const DEFAULT_CHUNK_DURATION_SEC: f64 = 20.0 * 60.0;
 pub const DEFAULT_CHUNK_OVERLAP_SEC: f64 = 60.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,7 +20,7 @@ impl ChunkPlan {
     }
 }
 
-/// Splits a video of `video_duration_sec` into 45-minute chunks with 1-minute overlap.
+/// Splits a video of `video_duration_sec` into 20-minute chunks with 1-minute overlap.
 pub fn plan_chunks(video_duration_sec: f64) -> Vec<ChunkPlan> {
     plan_chunks_with_params(
         video_duration_sec,
@@ -120,7 +120,7 @@ pub fn build_turkish_analysis_prompt(
     )
 }
 
-/// Parses Gemini's JSON text output for a single chunk.
+/// Parses a JSON payload for a single chunk into validated clip candidates.
 ///
 /// - An unparsable JSON payload or missing clips array returns an error.
 /// - Any single malformed or out-of-bounds candidate is dropped with a warning, not fatal.
@@ -132,15 +132,26 @@ pub fn parse_chunk_candidates_json(
     max_clip_sec: u32,
 ) -> Result<Vec<ClipCandidate>> {
     let root: Value = serde_json::from_str(raw_json.trim())
-        .map_err(|e| CoreError::Gemini(format!("Gemini yanıtı geçerli JSON değil: {e}")))?;
+        .map_err(|e| CoreError::Gemini(format!("Analiz yanıtı geçerli JSON değil: {e}")))?;
 
+    parse_chunk_candidates_value(&root, chunk, video_duration_sec, min_clip_sec, max_clip_sec)
+}
+
+/// Parses an already-decoded JSON `Value` for a single chunk into validated clip candidates.
+pub fn parse_chunk_candidates_value(
+    root: &Value,
+    chunk: ChunkPlan,
+    video_duration_sec: f64,
+    min_clip_sec: u32,
+    max_clip_sec: u32,
+) -> Result<Vec<ClipCandidate>> {
     let items = if let Some(arr) = root.as_array() {
         arr
     } else if let Some(arr) = root.get("clips").and_then(Value::as_array) {
         arr
     } else {
         return Err(CoreError::Gemini(
-            "Gemini yanıtında 'clips' dizisi bulunamadı.".to_string(),
+            "Analiz yanıtında 'clips' dizisi bulunamadı.".to_string(),
         ));
     };
 
@@ -282,19 +293,19 @@ mod tests {
     }
 
     #[test]
-    fn plans_45min_chunks_with_1min_overlap() {
+    fn plans_20min_chunks_with_1min_overlap() {
         // Short video -> 1 chunk
         let short = plan_chunks(120.0);
         assert_eq!(short.len(), 1);
         assert_eq!(short[0].start_sec, 0.0);
         assert_eq!(short[0].end_sec, 120.0);
 
-        // 90 minutes -> 3 chunks: [0, 2700], [2640, 5340], [5280, 5400]
-        let long = plan_chunks(5400.0);
+        // 40 minutes (2400s) -> 3 chunks: [0, 1200], [1140, 2340], [2280, 2400]
+        let long = plan_chunks(2400.0);
         assert_eq!(long.len(), 3);
-        assert_eq!((long[0].start_sec, long[0].end_sec), (0.0, 2700.0));
-        assert_eq!((long[1].start_sec, long[1].end_sec), (2640.0, 5340.0));
-        assert_eq!((long[2].start_sec, long[2].end_sec), (5280.0, 5400.0));
+        assert_eq!((long[0].start_sec, long[0].end_sec), (0.0, 1200.0));
+        assert_eq!((long[1].start_sec, long[1].end_sec), (1140.0, 2340.0));
+        assert_eq!((long[2].start_sec, long[2].end_sec), (2280.0, 2400.0));
     }
 
     #[test]

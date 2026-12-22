@@ -60,15 +60,53 @@ impl CameraRect {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisBackend {
+    #[default]
+    Agy,
+    GeminiApi,
+}
+
+impl AnalysisBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::GeminiApi => "gemini_api",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "agy" => Ok(Self::Agy),
+            "gemini_api" => Ok(Self::GeminiApi),
+            other => Err(CoreError::Validation(format!(
+                "Geçersiz analiz yöntemi: {other}. 'agy' veya 'gemini_api' olmalıdır."
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub channel: String,
     pub poll_interval_sec: u64,
+    #[serde(default)]
+    pub analysis_backend: AnalysisBackend,
+    #[serde(default)]
+    pub agy_model: String,
+    #[serde(default = "default_gemini_model")]
     pub gemini_model: String,
+    #[serde(default)]
+    pub full_hd_download: bool,
     pub min_clip_sec: u32,
     pub max_clip_sec: u32,
     pub default_layout: ClipLayout,
     pub camera_rect: CameraRect,
+}
+
+fn default_gemini_model() -> String {
+    DEFAULT_GEMINI_MODEL.to_string()
 }
 
 impl Default for Settings {
@@ -76,7 +114,10 @@ impl Default for Settings {
         Self {
             channel: DEFAULT_CHANNEL.to_string(),
             poll_interval_sec: DEFAULT_POLL_INTERVAL_SEC,
+            analysis_backend: AnalysisBackend::Agy,
+            agy_model: String::new(),
             gemini_model: DEFAULT_GEMINI_MODEL.to_string(),
+            full_hd_download: false,
             min_clip_sec: DEFAULT_MIN_CLIP_SEC,
             max_clip_sec: DEFAULT_MAX_CLIP_SEC,
             default_layout: ClipLayout::Blur,
@@ -95,6 +136,7 @@ impl Settings {
             ));
         }
 
+        validate_agy_model(&self.agy_model)?;
         validate_gemini_model(&self.gemini_model)?;
 
         if !(5..=300).contains(&self.min_clip_sec) {
@@ -171,6 +213,26 @@ pub fn validate_uuid(value: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_agy_model(model: &str) -> Result<()> {
+    if model.len() > 128 {
+        return Err(CoreError::Validation(
+            "Antigravity model adı en fazla 128 karakter olabilir.".to_string(),
+        ));
+    }
+
+    if !model
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return Err(CoreError::Validation(
+            "Antigravity model adı yalnızca küçük İngilizce harf, rakam, '.' ve '-' içerebilir."
+                .to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 pub fn validate_gemini_model(model: &str) -> Result<()> {
     if model.is_empty() || model.len() > 128 {
         return Err(CoreError::Validation(
@@ -230,7 +292,22 @@ mod tests {
 
     #[test]
     fn default_settings_are_valid() {
-        assert!(Settings::default().validate().is_ok());
+        let s = Settings::default();
+        assert!(s.validate().is_ok());
+        assert_eq!(s.analysis_backend, AnalysisBackend::Agy);
+        assert!(s.agy_model.is_empty());
+        assert!(!s.full_hd_download);
+    }
+
+    #[test]
+    fn agy_model_validation() {
+        assert!(validate_agy_model("").is_ok());
+        assert!(validate_agy_model("gemini-2.5-flash").is_ok());
+        assert!(validate_agy_model("model.v1-rc2").is_ok());
+        assert!(validate_agy_model("Gemini-Upper").is_err());
+        assert!(validate_agy_model("bad_underscore").is_err());
+        assert!(validate_agy_model("bad/slash").is_err());
+        assert!(validate_agy_model("has space").is_err());
     }
 
     #[test]
@@ -308,17 +385,23 @@ mod tests {
 
     #[test]
     fn settings_bounds_validation() {
-        let mut s = Settings::default();
-        s.min_clip_sec = 90;
-        s.max_clip_sec = 90;
+        let s = Settings {
+            min_clip_sec: 90,
+            max_clip_sec: 90,
+            ..Default::default()
+        };
         assert!(s.validate().is_err());
 
-        let mut s = Settings::default();
-        s.poll_interval_sec = 10;
+        let s = Settings {
+            poll_interval_sec: 10,
+            ..Default::default()
+        };
         assert!(s.validate().is_err());
 
-        let mut s = Settings::default();
-        s.gemini_model = "models/bad/path".to_string();
+        let s = Settings {
+            gemini_model: "models/bad/path".to_string(),
+            ..Default::default()
+        };
         assert!(s.validate().is_err());
     }
 

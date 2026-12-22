@@ -445,7 +445,15 @@ impl GeminiClient {
                     return Ok(RetryAction::Retry(delay));
                 }
 
-                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                let is_invalid_key_400 = status == StatusCode::BAD_REQUEST
+                    && body_snippet
+                        .to_ascii_lowercase()
+                        .contains("api key not valid");
+
+                if status == StatusCode::UNAUTHORIZED
+                    || status == StatusCode::FORBIDDEN
+                    || is_invalid_key_400
+                {
                     return Err(CoreError::Gemini(
                         "Gemini API anahtarı geçersiz veya yetkisiz.".to_string(),
                     ));

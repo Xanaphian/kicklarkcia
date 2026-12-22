@@ -57,7 +57,12 @@
     btnSaveSettings: document.getElementById("btn-save-settings"),
     settingChannel: document.getElementById("setting-channel"),
     settingPoll: document.getElementById("setting-poll"),
+    settingBackend: document.getElementById("setting-backend"),
+    settingAgyModel: document.getElementById("setting-agy-model"),
+    fieldAgyModel: document.getElementById("field-agy-model"),
+    fieldGeminiModel: document.getElementById("field-gemini-model"),
     settingModel: document.getElementById("setting-model"),
+    settingFullHd: document.getElementById("setting-full-hd"),
     settingLayout: document.getElementById("setting-layout"),
     settingMinClip: document.getElementById("setting-min-clip"),
     settingMaxClip: document.getElementById("setting-max-clip"),
@@ -212,6 +217,14 @@
     return layout === "split" ? "Bölünmüş" : "Bulanık";
   }
 
+  function isQuotaPausedRecording(rec) {
+    if (!rec || rec.status !== "analyzing") return false;
+    if (rec.quota_resume_at !== null && rec.quota_resume_at !== undefined) {
+      return true;
+    }
+    return String(rec.progress_message || "").toLowerCase().includes("kotası doldu");
+  }
+
   function recordingStatusMeta(rec) {
     if (rec.is_live) {
       return { label: "Canlı yayın", kind: "active" };
@@ -224,7 +237,9 @@
       case "downloading":
         return { label: "İndiriliyor", kind: "active" };
       case "analyzing":
-        return { label: "Analiz ediliyor", kind: "active" };
+        return isQuotaPausedRecording(rec)
+          ? { label: "Kota bekleniyor", kind: "warning" }
+          : { label: "Analiz ediliyor", kind: "active" };
       case "cutting":
         return { label: "Klipler kesiliyor", kind: "active" };
       case "done":
@@ -993,6 +1008,10 @@
     progressWrap.appendChild(progressBar);
     progressWrap.appendChild(progressText);
 
+    const warningEl = document.createElement("div");
+    warningEl.className = "recording-warning";
+    warningEl.hidden = true;
+
     const errorEl = document.createElement("div");
     errorEl.className = "recording-error";
     errorEl.hidden = true;
@@ -1020,6 +1039,7 @@
 
     root.appendChild(top);
     root.appendChild(progressWrap);
+    root.appendChild(warningEl);
     root.appendChild(errorEl);
     root.appendChild(actions);
 
@@ -1036,6 +1056,7 @@
       progressBar,
       progressMsgEl,
       progressPctEl,
+      warningEl,
       errorEl,
       btnAction,
       btnViewClips,
@@ -1089,10 +1110,21 @@
     ctrl.statusBadge.className = "status-badge";
     if (meta.kind === "active") {
       ctrl.statusBadge.classList.add("status-badge-active");
+    } else if (meta.kind === "warning") {
+      ctrl.statusBadge.classList.add("status-badge-warning");
     } else if (meta.kind === "done") {
       ctrl.statusBadge.classList.add("status-badge-done");
     } else if (meta.kind === "failed") {
       ctrl.statusBadge.classList.add("status-badge-failed");
+    }
+
+    const quotaPaused = isQuotaPausedRecording(rec);
+    if (quotaPaused) {
+      ctrl.warningEl.textContent =
+        rec.progress_message || "Antigravity kotası doldu, bekleniyor.";
+      ctrl.warningEl.hidden = false;
+    } else {
+      ctrl.warningEl.hidden = true;
     }
 
     const isActive =
@@ -1155,6 +1187,12 @@
         rec.progress_message = evt.message;
         if (evt.status === "failed") {
           rec.error_message = evt.message;
+          rec.quota_resume_at = null;
+        } else if (
+          evt.status !== "analyzing" ||
+          !String(evt.message || "").toLowerCase().includes("kotası doldu")
+        ) {
+          rec.quota_resume_at = null;
         }
         const ctrl = recordingRowNodes.get(rec.id);
         if (ctrl) {
@@ -1222,10 +1260,23 @@
     return Number((Number(frac) * 100).toFixed(2));
   }
 
+  function syncBackendModelFields() {
+    const isAgy = (dom.settingBackend.value || "agy") === "agy";
+    if (dom.fieldAgyModel) {
+      dom.fieldAgyModel.hidden = !isAgy;
+    }
+    if (dom.fieldGeminiModel) {
+      dom.fieldGeminiModel.hidden = isAgy;
+    }
+  }
+
   function populateSettingsForm(s) {
     dom.settingChannel.value = s.channel || "";
     dom.settingPoll.value = String(s.poll_interval_sec);
+    dom.settingBackend.value = s.analysis_backend || "agy";
+    dom.settingAgyModel.value = s.agy_model || "";
     dom.settingModel.value = s.gemini_model || "";
+    dom.settingFullHd.checked = Boolean(s.full_hd_download);
     dom.settingLayout.value = s.default_layout || "blur";
     dom.settingMinClip.value = String(s.min_clip_sec);
     dom.settingMaxClip.value = String(s.max_clip_sec);
@@ -1235,6 +1286,7 @@
     dom.settingCamY.value = String(toPercent(rect.y));
     dom.settingCamW.value = String(toPercent(rect.w));
     dom.settingCamH.value = String(toPercent(rect.h));
+    syncBackendModelFields();
     drawCameraPreview();
   }
 
@@ -1289,7 +1341,10 @@
     const payload = {
       channel: dom.settingChannel.value.trim(),
       poll_interval_sec: Number(dom.settingPoll.value),
+      analysis_backend: dom.settingBackend.value,
+      agy_model: dom.settingAgyModel.value.trim(),
       gemini_model: dom.settingModel.value.trim(),
+      full_hd_download: Boolean(dom.settingFullHd.checked),
       min_clip_sec: Number(dom.settingMinClip.value),
       max_clip_sec: Number(dom.settingMaxClip.value),
       default_layout: dom.settingLayout.value,
@@ -1310,6 +1365,7 @@
       });
       state.settingsDirty = false;
       populateSettingsForm(saved);
+      refreshStatus();
       dom.settingsFeedback.className = "feedback-bar feedback-success";
       dom.settingsFeedback.textContent = "Ayarlar kaydedildi.";
       dom.settingsFeedback.hidden = false;
@@ -1404,6 +1460,7 @@
     });
     dom.settingsForm.addEventListener("change", function () {
       state.settingsDirty = true;
+      syncBackendModelFields();
       drawCameraPreview();
     });
 

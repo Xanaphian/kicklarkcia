@@ -61,11 +61,20 @@ pub enum CoreError {
     #[error("Bu kayıt gizli (private) olduğu için indirilemiyor.")]
     PrivateRecording,
 
+    #[error("Bu kayıt artık Kick'te bulunamadığı için indirilemiyor (silinmiş veya süresi dolmuş olabilir).")]
+    RecordingUnavailable,
+
     #[error("Yeterli boş disk alanı yok. Gerekli tahmini alan: {required_mb} MB, mevcut boş alan: {available_mb} MB.")]
     InsufficientDiskSpace { required_mb: u64, available_mb: u64 },
 
     #[error("GEMINI_API_KEY ortam değişkeni tanımlı değil. Lütfen GEMINI_API_KEY ayarlayıp tekrar deneyin.")]
     MissingApiKey,
+
+    #[error("Antigravity (agy) oturumu açık değil. Terminalde bir kez 'agy' komutunu çalıştırıp giriş yapın, ardından 'Tekrar dene' ile devam edin.")]
+    AgyAuthRequired,
+
+    #[error("Antigravity analiz hatası: {0}")]
+    Agy(String),
 
     #[error(
         "Gerekli harici araç bulunamadı: {tool}. Lütfen PATH içinde kurulu olduğundan emin olun."

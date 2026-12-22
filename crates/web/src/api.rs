@@ -12,8 +12,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kicklarkcia_core::{
-    Clip, ClipEdit, ClipLayout, CoreError, ProgressEvent, Recording, ScanResult, Settings,
-    ToolPaths,
+    AnalysisBackend, Clip, ClipEdit, ClipLayout, CoreError, ProgressEvent, Recording, ScanResult,
+    Settings, ToolPaths,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,7 @@ pub struct ToolsStatus {
     pub yt_dlp: bool,
     pub ffmpeg: bool,
     pub ffprobe: bool,
+    pub agy: bool,
 }
 
 impl ToolsStatus {
@@ -38,6 +39,7 @@ impl ToolsStatus {
             yt_dlp: true,
             ffmpeg: true,
             ffprobe: true,
+            agy: true,
         }
     }
 }
@@ -66,6 +68,7 @@ pub enum WebEvent {
 
 #[derive(Debug, Serialize)]
 pub struct StatusResponse {
+    pub analysis_backend: AnalysisBackend,
     pub has_gemini_api_key: bool,
     pub tools: ToolsStatus,
     pub warnings: Vec<String>,
@@ -115,15 +118,17 @@ pub struct DeleteResponse {
 }
 
 pub async fn check_tools(tools: &ToolPaths) -> ToolsStatus {
-    let (yt_dlp, ffmpeg, ffprobe) = tokio::join!(
+    let (yt_dlp, ffmpeg, ffprobe, agy) = tokio::join!(
         probe_tool(&tools.yt_dlp, "--version"),
         probe_tool(&tools.ffmpeg, "-version"),
         probe_tool(&tools.ffprobe, "-version"),
+        probe_tool(&tools.agy, "--version"),
     );
     ToolsStatus {
         yt_dlp,
         ffmpeg,
         ffprobe,
+        agy,
     }
 }
 
@@ -145,13 +150,29 @@ async fn probe_tool(program: &Path, version_arg: &str) -> bool {
     }
 }
 
-pub fn build_startup_warnings(has_gemini_api_key: bool, tools: &ToolsStatus) -> Vec<String> {
+pub fn build_startup_warnings(
+    backend: AnalysisBackend,
+    has_gemini_api_key: bool,
+    tools: &ToolsStatus,
+) -> Vec<String> {
     let mut warnings = Vec::new();
-    if !has_gemini_api_key {
-        warnings.push(
-            "GEMINI_API_KEY ortam değişkeni tanımlı değil. Kayıtlar Gemini ile analiz edilemez; anahtarı ayarlayıp uygulamayı yeniden başlatın."
-                .to_string(),
-        );
+    match backend {
+        AnalysisBackend::Agy => {
+            if !tools.agy {
+                warnings.push(
+                    "Antigravity CLI (agy) bulunamadı. Otomatik analiz için 'agy' PATH içinde kurulu olmalı ve oturum açılmış olmalıdır."
+                        .to_string(),
+                );
+            }
+        }
+        AnalysisBackend::GeminiApi => {
+            if !has_gemini_api_key {
+                warnings.push(
+                    "GEMINI_API_KEY ortam değişkeni tanımlı değil. Gemini API modu için anahtarı ayarlayıp uygulamayı yeniden başlatın."
+                        .to_string(),
+                );
+            }
+        }
     }
     if !tools.yt_dlp {
         warnings.push(
@@ -175,6 +196,11 @@ pub fn build_startup_warnings(has_gemini_api_key: bool, tools: &ToolsStatus) -> 
 }
 
 pub async fn get_status(State(state): State<AppState>) -> Response {
+    let analysis_backend = state
+        .core
+        .get_settings()
+        .map(|s| s.analysis_backend)
+        .unwrap_or_default();
     let has_gemini_api_key = state.api_key_source.resolve().is_ok();
     let tools = state
         .tools_status
@@ -184,8 +210,9 @@ pub async fn get_status(State(state): State<AppState>) -> Response {
             yt_dlp: false,
             ffmpeg: false,
             ffprobe: false,
+            agy: false,
         });
-    let warnings = build_startup_warnings(has_gemini_api_key, &tools);
+    let warnings = build_startup_warnings(analysis_backend, has_gemini_api_key, &tools);
     let active_progress = state.core.current_progress();
     let recuts = state
         .recut_states
@@ -196,6 +223,7 @@ pub async fn get_status(State(state): State<AppState>) -> Response {
     json_no_store(
         StatusCode::OK,
         &StatusResponse {
+            analysis_backend,
             has_gemini_api_key,
             tools,
             warnings,
@@ -433,16 +461,24 @@ pub async fn recut_clip(
         None => None,
     };
 
-    match state.core.recording_file_path(clip.recording_id) {
-        Ok(source_path) => {
-            if !source_path.exists() {
-                return error_response(
-                    StatusCode::NOT_FOUND,
-                    "Kaynak video dosyası bulunamadığı için klip yeniden kesilemiyor.",
-                );
+    let full_hd_download = state
+        .core
+        .get_settings()
+        .map(|s| s.full_hd_download)
+        .unwrap_or(false);
+
+    if full_hd_download {
+        match state.core.recording_file_path(clip.recording_id) {
+            Ok(source_path) => {
+                if !source_path.exists() {
+                    return error_response(
+                        StatusCode::NOT_FOUND,
+                        "Kaynak video dosyası bulunamadığı için klip yeniden kesilemiyor.",
+                    );
+                }
             }
+            Err(err) => return map_core_error(err),
         }
-        Err(err) => return map_core_error(err),
     }
 
     let running_state = RecutState {
@@ -588,7 +624,17 @@ pub async fn update_settings(
 pub async fn events_sse(State(state): State<AppState>) -> impl IntoResponse {
     let mut progress_rx = state.core.subscribe_progress();
     let mut web_rx = state.web_events_tx.subscribe();
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+
+    if *shutdown_rx.borrow() {
+        drop(tx);
+        return Sse::new(ReceiverStream::new(rx)).keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        );
+    }
 
     if let Some(current) = state.core.current_progress() {
         if let Ok(data) = serde_json::to_string(&current) {
@@ -599,6 +645,7 @@ pub async fn events_sse(State(state): State<AppState>) -> impl IntoResponse {
     tokio::spawn(async move {
         loop {
             tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => break,
                 res = progress_rx.recv() => {
                     match res {
                         Ok(evt) => {
@@ -641,6 +688,17 @@ pub async fn events_sse(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
+async fn wait_for_shutdown(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    while shutdown_rx.changed().await.is_ok() {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+    }
+}
+
 fn json_no_store<T: Serialize>(status: StatusCode, payload: &T) -> Response {
     match serde_json::to_string(payload) {
         Ok(body) => (
@@ -672,12 +730,16 @@ fn map_core_error(err: CoreError) -> Response {
         CoreError::NotFound(_) => StatusCode::NOT_FOUND,
         CoreError::InvalidState(_) => StatusCode::CONFLICT,
         CoreError::MissingApiKey
+        | CoreError::AgyAuthRequired
         | CoreError::ToolNotFound { .. }
         | CoreError::OutdatedYtDlp
         | CoreError::SubscriberOnly
         | CoreError::PrivateRecording
+        | CoreError::RecordingUnavailable
         | CoreError::InsufficientDiskSpace { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-        CoreError::ExternalCommand { .. } | CoreError::Gemini(_) => StatusCode::BAD_GATEWAY,
+        CoreError::ExternalCommand { .. } | CoreError::Gemini(_) | CoreError::Agy(_) => {
+            StatusCode::BAD_GATEWAY
+        }
         CoreError::Database(_) | CoreError::Io(_) | CoreError::Json(_) | CoreError::Internal(_) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }

@@ -17,10 +17,10 @@ use hyper_util::rt::TokioIo;
 use kicklarkcia_core::db::Database;
 use kicklarkcia_core::process::{run_command_capture, DEFAULT_STDERR_TAIL_BYTES};
 use kicklarkcia_core::{
-    ApiKeySource, CameraRect, ClipCandidate, ClipEdit, ClipLayout, CoreConfig, CoreError,
-    CoreService, DiskSpaceChecker, DownloadProgressFn, FfmpegMedia, FixedDiskSpaceChecker,
-    KickClient, PipelineStep, RecordingStatus, Result, RetryConfig, ScannedEntry, SecretKey,
-    ToolPaths,
+    AnalysisBackend, ApiKeySource, CameraRect, ClipCandidate, ClipEdit, ClipLayout, CoreConfig,
+    CoreError, CoreService, DiskSpaceChecker, DownloadProgressFn, FfmpegMedia,
+    FixedDiskSpaceChecker, KickClient, PipelineStep, RecordingStatus, Result, RetryConfig,
+    ScannedEntry, SecretKey, ToolPaths,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -132,6 +132,7 @@ impl KickClient for FakeKickClient {
         _channel: &str,
         _kick_id: &str,
         dest_tmp_path: &Path,
+        _full_hd: bool,
         mut on_progress: DownloadProgressFn,
     ) -> Result<()> {
         let (src, fail_msg) = {
@@ -157,6 +158,54 @@ impl KickClient for FakeKickClient {
         on_progress(100.0);
         Ok(())
     }
+
+    async fn download_section(
+        &self,
+        _channel: &str,
+        _kick_id: &str,
+        start_sec: f64,
+        end_sec: f64,
+        dest_tmp_path: &Path,
+    ) -> Result<()> {
+        let src = self
+            .state
+            .lock()
+            .unwrap()
+            .source_video
+            .clone()
+            .expect("FakeKickClient missing source_video");
+        if let Some(parent) = dest_tmp_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let dur = (end_sec - start_sec).max(0.5);
+        let args: Vec<OsString> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-ss".into(),
+            format!("{start_sec:.3}").into(),
+            "-i".into(),
+            src.as_os_str().to_os_string(),
+            "-t".into(),
+            format!("{dur:.3}").into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "ultrafast".into(),
+            "-c:a".into(),
+            "aac".into(),
+            dest_tmp_path.as_os_str().to_os_string(),
+        ];
+        let out =
+            run_command_capture(Path::new("ffmpeg"), &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+        assert!(
+            out.success,
+            "fake section ffmpeg failed: {}",
+            out.stderr_tail
+        );
+        Ok(())
+    }
 }
 
 // ---- Fake Gemini HTTP Server on 127.0.0.1 ----
@@ -171,6 +220,7 @@ enum GeneratePlan {
     EchoSecretError {
         status: StatusCode,
     },
+    InvalidKey400,
     Always500,
 }
 
@@ -436,6 +486,15 @@ async fn handle_fake_gemini_request(
                     .unwrap();
                 Ok(resp)
             }
+            Some(GeneratePlan::InvalidKey400) => {
+                let resp = Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(Full::new(Bytes::from(
+                        r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key."}}"#,
+                    )))
+                    .unwrap();
+                Ok(resp)
+            }
             Some(GeneratePlan::Always500) | None => {
                 let resp = Response::builder()
                     .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -659,6 +718,10 @@ async fn end_to_end_fake_gemini_lavfi_ffprobe_and_recut() {
     cfg.api_key_source = ApiKeySource::Fixed(SecretKey::new(TEST_API_KEY));
 
     let core = CoreService::with_dependencies(cfg, kick.clone(), plenty_disk()).unwrap();
+    let mut s = core.get_settings().unwrap();
+    s.analysis_backend = AnalysisBackend::GeminiApi;
+    s.full_hd_download = true;
+    core.update_settings(s).unwrap();
     let mut progress_rx = core.subscribe_progress();
 
     // First scan + second scan auto-enqueues
@@ -803,6 +866,9 @@ async fn missing_api_key_keeps_download_and_key_never_in_errors() {
         let mut cfg = CoreConfig::new(&data_dir);
         cfg.api_key_source = ApiKeySource::Missing;
         let core = CoreService::with_dependencies(cfg, kick.clone(), plenty_disk()).unwrap();
+        let mut s = core.get_settings().unwrap();
+        s.analysis_backend = AnalysisBackend::GeminiApi;
+        core.update_settings(s).unwrap();
         core.scan_channel().await.unwrap();
         core.scan_channel().await.unwrap();
 
@@ -816,14 +882,18 @@ async fn missing_api_key_keeps_download_and_key_never_in_errors() {
         assert_eq!(kick.download_calls(), 1);
     }
 
-    // 2. Restart with a server that echoes the secret key on HTTP 500 -> verify key is redacted!
+    // 2. Restart with a server that echoes the secret key on HTTP 400 -> verify key is redacted!
+    // And then test HTTP 400 "API key not valid" gets the same clear message as 401/403!
     let server = FakeGeminiServer::start(
         TEST_API_KEY,
         0,
         false,
-        vec![GeneratePlan::EchoSecretError {
-            status: StatusCode::BAD_REQUEST,
-        }],
+        vec![
+            GeneratePlan::EchoSecretError {
+                status: StatusCode::BAD_REQUEST,
+            },
+            GeneratePlan::InvalidKey400,
+        ],
     )
     .await;
 
@@ -855,6 +925,20 @@ async fn missing_api_key_keeps_download_and_key_never_in_errors() {
             server.state.lock().unwrap().delete_count,
             1,
             "uploaded file must be deleted even on generateContent failure"
+        );
+
+        // Retry again: HTTP 400 "API key not valid" gets clear auth message
+        core.retry_recording(rec.id).unwrap();
+        let invalid_key_fail = core.process_next_job().await.unwrap().unwrap();
+        assert_eq!(invalid_key_fail.status, RecordingStatus::Failed);
+        assert!(
+            invalid_key_fail
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Gemini API anahtarı geçersiz veya yetkisiz"),
+            "400 API key not valid should produce clear message, got: {:?}",
+            invalid_key_fail.error_message
         );
     }
 }
@@ -898,6 +982,9 @@ async fn resume_after_restart_for_downloading_analyzing_and_cutting() {
         {
             let core =
                 CoreService::with_dependencies(cfg.clone(), kick.clone(), plenty_disk()).unwrap();
+            let mut s = core.get_settings().unwrap();
+            s.analysis_backend = AnalysisBackend::GeminiApi;
+            core.update_settings(s).unwrap();
             core.scan_channel().await.unwrap();
             let rec = core.list_recordings().unwrap().remove(0);
             core.enqueue_recording(rec.id).unwrap();
@@ -959,6 +1046,9 @@ async fn resume_after_restart_for_downloading_analyzing_and_cutting() {
         let rec_id = {
             let core =
                 CoreService::with_dependencies(cfg.clone(), kick.clone(), plenty_disk()).unwrap();
+            let mut s = core.get_settings().unwrap();
+            s.analysis_backend = AnalysisBackend::GeminiApi;
+            core.update_settings(s).unwrap();
             core.scan_channel().await.unwrap();
             let rec = core.list_recordings().unwrap().remove(0);
             core.enqueue_recording(rec.id).unwrap();
@@ -1010,6 +1100,9 @@ async fn resume_after_restart_for_downloading_analyzing_and_cutting() {
         let (clip1_id, clip2_id, clip1_sentinel) = {
             let core =
                 CoreService::with_dependencies(cfg.clone(), kick.clone(), plenty_disk()).unwrap();
+            let mut s = core.get_settings().unwrap();
+            s.full_hd_download = true;
+            core.update_settings(s).unwrap();
             core.scan_channel().await.unwrap();
             let rec = core.list_recordings().unwrap().remove(0);
 
@@ -1194,6 +1287,9 @@ async fn silent_video_cut_and_error_cases() {
         cfg.gemini_retry = fast_retry_config();
         cfg.api_key_source = ApiKeySource::Fixed(SecretKey::new(TEST_API_KEY));
         let core = CoreService::with_dependencies(cfg, kick, plenty_disk()).unwrap();
+        let mut s = core.get_settings().unwrap();
+        s.analysis_backend = AnalysisBackend::GeminiApi;
+        core.update_settings(s).unwrap();
         core.scan_channel().await.unwrap();
         let rec = core.list_recordings().unwrap().remove(0);
         core.enqueue_recording(rec.id).unwrap();

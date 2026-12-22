@@ -3,10 +3,13 @@ use std::path::Path;
 use crate::error::{CoreError, Result};
 
 const BYTES_PER_MB: u64 = 1024 * 1024;
+/// Estimated bitrate for 360p Kick VOD (~80 KB/s) plus margin.
+const ESTIMATED_360P_BYTES_PER_SEC: f64 = 80_000.0;
 /// Estimated bitrate for 1080p Kick VOD (~8 Mbps = 1 MB/s) plus margin.
-const ESTIMATED_BYTES_PER_SEC: f64 = 1_000_000.0;
+const ESTIMATED_1080P_BYTES_PER_SEC: f64 = 1_000_000.0;
 const SAFETY_FLOOR_BYTES: u64 = 256 * BYTES_PER_MB;
-const UNKNOWN_DURATION_ESTIMATE_BYTES: u64 = 2 * 1024 * BYTES_PER_MB;
+const UNKNOWN_DURATION_360P_ESTIMATE_BYTES: u64 = 512 * BYTES_PER_MB;
+const UNKNOWN_DURATION_1080P_ESTIMATE_BYTES: u64 = 2 * 1024 * BYTES_PER_MB;
 
 pub trait DiskSpaceChecker: Send + Sync {
     fn available_bytes(&self, path: &Path) -> Result<u64>;
@@ -35,13 +38,29 @@ impl DiskSpaceChecker for FixedDiskSpaceChecker {
 
 /// Estimates required disk space (with safety margin) for downloading and processing a VOD.
 pub fn estimate_required_bytes(duration_sec: Option<f64>) -> u64 {
+    estimate_required_bytes_for_mode(duration_sec, true)
+}
+
+/// Estimates required disk space for either 360p default mode (~80 KB/s) or 1080p full-HD mode (~1 MB/s).
+pub fn estimate_required_bytes_for_mode(duration_sec: Option<f64>, full_hd: bool) -> u64 {
+    let bytes_per_sec = if full_hd {
+        ESTIMATED_1080P_BYTES_PER_SEC
+    } else {
+        ESTIMATED_360P_BYTES_PER_SEC
+    };
+    let unknown_default = if full_hd {
+        UNKNOWN_DURATION_1080P_ESTIMATE_BYTES
+    } else {
+        UNKNOWN_DURATION_360P_ESTIMATE_BYTES
+    };
+
     match duration_sec {
         Some(d) if d.is_finite() && d > 0.0 => {
-            let raw = (d.max(60.0) * ESTIMATED_BYTES_PER_SEC) as u64;
+            let raw = (d.max(60.0) * bytes_per_sec) as u64;
             let with_margin = raw.saturating_add(raw / 3);
             with_margin.saturating_add(SAFETY_FLOOR_BYTES)
         }
-        _ => UNKNOWN_DURATION_ESTIMATE_BYTES,
+        _ => unknown_default,
     }
 }
 
@@ -50,7 +69,16 @@ pub fn ensure_disk_space(
     target_dir: &Path,
     duration_sec: Option<f64>,
 ) -> Result<()> {
-    let required = estimate_required_bytes(duration_sec);
+    ensure_disk_space_for_mode(checker, target_dir, duration_sec, true)
+}
+
+pub fn ensure_disk_space_for_mode(
+    checker: &dyn DiskSpaceChecker,
+    target_dir: &Path,
+    duration_sec: Option<f64>,
+    full_hd: bool,
+) -> Result<()> {
+    let required = estimate_required_bytes_for_mode(duration_sec, full_hd);
     let available = checker.available_bytes(target_dir)?;
     if available < required {
         return Err(CoreError::InsufficientDiskSpace {
@@ -121,11 +149,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn estimate_grows_with_duration_and_margin() {
-        let short = estimate_required_bytes(Some(120.0));
-        let long = estimate_required_bytes(Some(7200.0));
+    fn estimate_grows_with_duration_and_margin_and_differs_by_mode() {
+        let short = estimate_required_bytes_for_mode(Some(120.0), true);
+        let long = estimate_required_bytes_for_mode(Some(7200.0), true);
+        let long_360 = estimate_required_bytes_for_mode(Some(7200.0), false);
         assert!(short >= SAFETY_FLOOR_BYTES);
         assert!(long > short);
+        assert!(long > long_360 * 5);
+        assert!(long_360 > SAFETY_FLOOR_BYTES);
     }
 
     #[test]

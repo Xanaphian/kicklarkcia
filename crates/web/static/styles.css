@@ -569,6 +569,12 @@ body {
   color: var(--danger);
 }
 
+.status-badge-warning {
+  border-color: var(--warning);
+  color: var(--warning);
+  background-color: var(--warning-bg);
+}
+
 .progress-wrap {
   display: flex;
   flex-direction: column;
@@ -609,6 +615,16 @@ body {
 .recording-error {
   border: 1px solid var(--danger);
   background-color: var(--danger-bg);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  font-size: 0.88rem;
+  word-break: break-word;
+}
+
+.recording-warning {
+  border: 1px solid var(--warning);
+  background-color: var(--warning-bg);
+  color: var(--text);
   border-radius: var(--radius);
   padding: 8px 10px;
   font-size: 0.88rem;
@@ -661,6 +677,25 @@ body {
 .form-field label {
   font-size: 0.9rem;
   font-weight: 600;
+}
+
+.form-field-checkbox {
+  justify-content: center;
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.checkbox-input {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 .field-hint {

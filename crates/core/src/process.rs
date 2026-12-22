@@ -15,6 +15,7 @@ pub struct ToolPaths {
     pub yt_dlp: PathBuf,
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
+    pub agy: PathBuf,
 }
 
 impl Default for ToolPaths {
@@ -23,6 +24,7 @@ impl Default for ToolPaths {
             yt_dlp: PathBuf::from("yt-dlp"),
             ffmpeg: PathBuf::from("ffmpeg"),
             ffprobe: PathBuf::from("ffprobe"),
+            agy: PathBuf::from("agy"),
         }
     }
 }
@@ -42,12 +44,27 @@ pub async fn run_command_capture(
     args: &[OsString],
     max_stderr_bytes: usize,
 ) -> Result<CommandOutput> {
+    run_command_capture_in_dir(program, args, None, max_stderr_bytes).await
+}
+
+/// Runs an external program with an optional working directory (never via a shell),
+/// sets `kill_on_drop(true)`, captures stdout, and retains a bounded tail of stderr.
+pub async fn run_command_capture_in_dir(
+    program: &Path,
+    args: &[OsString],
+    cwd: Option<&Path>,
+    max_stderr_bytes: usize,
+) -> Result<CommandOutput> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
 
     let mut child = cmd.spawn().map_err(|err| map_spawn_error(program, err))?;
     let stdout_pipe = child

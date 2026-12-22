@@ -11,8 +11,9 @@ use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use kicklarkcia_core::db::Database;
 use kicklarkcia_core::{
-    ApiKeySource, Clip, ClipCandidate, ClipLayout, CoreConfig, CoreService, DownloadProgressFn,
-    FixedDiskSpaceChecker, KickClient, Result as CoreResult, ScannedEntry, SecretKey, Settings,
+    AnalysisBackend, ApiKeySource, Clip, ClipCandidate, ClipLayout, CoreConfig, CoreService,
+    DownloadProgressFn, FixedDiskSpaceChecker, KickClient, Result as CoreResult, ScannedEntry,
+    SecretKey, Settings,
 };
 use kicklarkcia_web::api::ToolsStatus;
 use kicklarkcia_web::{build_router, AppState};
@@ -40,7 +41,19 @@ impl KickClient for FakeKickClient {
         _channel: &str,
         _kick_id: &str,
         _output_path: &Path,
+        _full_hd: bool,
         _on_progress: DownloadProgressFn,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn download_section(
+        &self,
+        _channel: &str,
+        _kick_id: &str,
+        _start_sec: f64,
+        _end_sec: f64,
+        _dest_tmp_path: &Path,
     ) -> CoreResult<()> {
         Ok(())
     }
@@ -441,10 +454,29 @@ async fn settings_validation_rejects_invalid_values_and_persists_valid_values() 
     let (status, _, _) = harness.send(req).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Valid update persists
+    // Invalid agy_model (uppercase / slash)
+    let bad_agy = Settings {
+        agy_model: "Bad/Model".to_string(),
+        ..Default::default()
+    };
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/settings")
+        .header(HOST, TEST_HOST)
+        .header(ORIGIN, TEST_ORIGIN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&bad_agy).unwrap()))
+        .unwrap();
+    let (status, _, _) = harness.send(req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Valid update persists (including analysis_backend, agy_model, full_hd_download)
     let valid = Settings {
         channel: "yeni_kanal".to_string(),
         poll_interval_sec: 240,
+        analysis_backend: AnalysisBackend::GeminiApi,
+        agy_model: "gemini-2.5-flash".to_string(),
+        full_hd_download: true,
         min_clip_sec: 20,
         max_clip_sec: 75,
         default_layout: ClipLayout::Split,
@@ -473,13 +505,14 @@ async fn settings_validation_rejects_invalid_values_and_persists_valid_values() 
 }
 
 #[tokio::test]
-async fn gemini_api_key_never_appears_in_any_response_and_status_exposes_boolean_only() {
+async fn gemini_api_key_never_appears_in_any_response_and_status_warnings_match_backend() {
     let harness = TestHarness::new(
         ApiKeySource::Fixed(SecretKey::new(TEST_SECRET_KEY)),
         ToolsStatus {
             yt_dlp: false,
             ffmpeg: true,
             ffprobe: true,
+            agy: true,
         },
     );
     harness.seed_clip("Deneme klip", b"fake-mp4");
@@ -512,28 +545,100 @@ async fn gemini_api_key_never_appears_in_any_response_and_status_exposes_boolean
         }
     }
 
-    // Verify /api/status returns only boolean true for has_gemini_api_key and warns for missing yt-dlp
+    // Verify /api/status returns boolean true for has_gemini_api_key and warns only for missing yt-dlp
     let (status, _, body) = harness.send(get_req("/api/status", Some(TEST_HOST))).await;
     assert_eq!(status, StatusCode::OK);
     let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["analysis_backend"], Value::String("agy".to_string()));
     assert_eq!(json["has_gemini_api_key"], Value::Bool(true));
     assert_eq!(json["tools"]["yt_dlp"], Value::Bool(false));
+    assert_eq!(json["tools"]["agy"], Value::Bool(true));
     let warnings = json["warnings"].as_array().unwrap();
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].as_str().unwrap().contains("yt-dlp"));
 
-    // Verify missing key sets has_gemini_api_key=false and includes warning
-    let missing_harness = TestHarness::new(ApiKeySource::Missing, ToolsStatus::all_present());
-    let (status, _, body) = missing_harness
+    // Default backend is `agy`: missing GEMINI_API_KEY produces NO warning when all tools (including agy) are present!
+    let agy_no_key = TestHarness::new(ApiKeySource::Missing, ToolsStatus::all_present());
+    let (status, _, body) = agy_no_key
         .send(get_req("/api/status", Some(TEST_HOST)))
         .await;
     assert_eq!(status, StatusCode::OK);
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["has_gemini_api_key"], Value::Bool(false));
+    assert!(
+        json["warnings"].as_array().unwrap().is_empty(),
+        "agy backend must not warn about missing GEMINI_API_KEY"
+    );
+
+    // Missing agy tool in agy mode DOES produce an agy warning
+    let missing_agy = TestHarness::new(
+        ApiKeySource::Missing,
+        ToolsStatus {
+            yt_dlp: true,
+            ffmpeg: true,
+            ffprobe: true,
+            agy: false,
+        },
+    );
+    let (status, _, body) = missing_agy
+        .send(get_req("/api/status", Some(TEST_HOST)))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let json: Value = serde_json::from_slice(&body).unwrap();
     let warnings = json["warnings"].as_array().unwrap();
-    assert!(warnings
-        .iter()
-        .any(|w| w.as_str().unwrap_or("").contains("GEMINI_API_KEY")));
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].as_str().unwrap().contains("agy"));
+
+    // Switching to gemini_api with missing key DOES warn about GEMINI_API_KEY (and not agy)
+    let mut s = missing_agy.core.get_settings().unwrap();
+    s.analysis_backend = AnalysisBackend::GeminiApi;
+    missing_agy.core.update_settings(s).unwrap();
+    let (status, _, body) = missing_agy
+        .send(get_req("/api/status", Some(TEST_HOST)))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    let warnings = json["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].as_str().unwrap().contains("GEMINI_API_KEY"));
+}
+
+#[tokio::test]
+async fn sse_stream_ends_cleanly_on_shutdown() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = CoreConfig::new(tmp.path());
+    let kick = Arc::new(FakeKickClient { entries: vec![] });
+    let disk = Arc::new(FixedDiskSpaceChecker {
+        available: 100 * 1024 * 1024 * 1024,
+    });
+    let core = Arc::new(CoreService::with_dependencies(cfg, kick, disk).unwrap());
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+    let state = AppState::with_shutdown(
+        core,
+        TEST_PORT,
+        ApiKeySource::Missing,
+        ToolsStatus::all_present(),
+        shutdown_tx.clone(),
+    );
+    let router = build_router(state);
+
+    let resp = router
+        .oneshot(get_req("/api/events", Some(TEST_HOST)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Signal shutdown -> SSE body stream must finish promptly rather than hanging forever.
+    let _ = shutdown_tx.send(true);
+    let finished = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        resp.into_body().collect(),
+    )
+    .await;
+    assert!(
+        finished.is_ok(),
+        "SSE stream should close immediately on shutdown"
+    );
 }
 
 #[tokio::test]

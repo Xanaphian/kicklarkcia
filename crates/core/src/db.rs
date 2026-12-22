@@ -8,7 +8,7 @@ use crate::error::{CoreError, Result};
 use crate::models::{
     Clip, ClipCandidate, ClipLayout, PipelineStep, Recording, RecordingStatus, ScanResult,
 };
-use crate::settings::{CameraRect, Settings};
+use crate::settings::{AnalysisBackend, CameraRect, Settings};
 
 const AUTO_ENQUEUE_MIN_DURATION_SEC: f64 = 300.0;
 
@@ -78,7 +78,10 @@ impl Database {
                 cam_x REAL NOT NULL,
                 cam_y REAL NOT NULL,
                 cam_w REAL NOT NULL,
-                cam_h REAL NOT NULL
+                cam_h REAL NOT NULL,
+                analysis_backend TEXT NOT NULL DEFAULT 'agy',
+                agy_model TEXT NOT NULL DEFAULT '',
+                full_hd_download INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS channel_state (
@@ -96,12 +99,14 @@ impl Database {
                 published_at INTEGER,
                 availability TEXT NOT NULL,
                 is_live INTEGER NOT NULL DEFAULT 0,
+                auto_pending INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL,
                 queued INTEGER NOT NULL DEFAULT 0,
                 queued_at INTEGER,
                 resume_step TEXT,
                 download_done INTEGER NOT NULL DEFAULT 0,
                 analysis_done INTEGER NOT NULL DEFAULT 0,
+                quota_resume_at INTEGER,
                 progress_percent REAL NOT NULL DEFAULT 0.0,
                 progress_message TEXT NOT NULL DEFAULT '',
                 error_message TEXT,
@@ -130,11 +135,37 @@ impl Database {
                 score INTEGER NOT NULL,
                 layout TEXT NOT NULL,
                 cut_done INTEGER NOT NULL DEFAULT 0,
+                section_start_sec REAL,
+                section_end_sec REAL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
             ",
         )?;
+
+        // Additive migrations for existing SQLite databases
+        ensure_column(
+            &conn,
+            "settings",
+            "analysis_backend",
+            "TEXT NOT NULL DEFAULT 'agy'",
+        )?;
+        ensure_column(&conn, "settings", "agy_model", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(
+            &conn,
+            "settings",
+            "full_hd_download",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "recordings",
+            "auto_pending",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&conn, "recordings", "quota_resume_at", "INTEGER")?;
+        ensure_column(&conn, "clips", "section_start_sec", "REAL")?;
+        ensure_column(&conn, "clips", "section_end_sec", "REAL")?;
 
         let defaults = Settings::default();
         conn.execute(
@@ -142,8 +173,9 @@ impl Database {
             INSERT OR IGNORE INTO settings (
                 id, channel, poll_interval_sec, gemini_model,
                 min_clip_sec, max_clip_sec, default_layout,
-                cam_x, cam_y, cam_w, cam_h
-            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                cam_x, cam_y, cam_w, cam_h,
+                analysis_backend, agy_model, full_hd_download
+            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             ",
             params![
                 defaults.channel,
@@ -156,6 +188,9 @@ impl Database {
                 defaults.camera_rect.y,
                 defaults.camera_rect.w,
                 defaults.camera_rect.h,
+                defaults.analysis_backend.as_str(),
+                defaults.agy_model,
+                i64::from(defaults.full_hd_download),
             ],
         )?;
 
@@ -168,7 +203,8 @@ impl Database {
             "
             SELECT channel, poll_interval_sec, gemini_model,
                    min_clip_sec, max_clip_sec, default_layout,
-                   cam_x, cam_y, cam_w, cam_h
+                   cam_x, cam_y, cam_w, cam_h,
+                   analysis_backend, agy_model, full_hd_download
             FROM settings
             WHERE id = 1
             ",
@@ -176,10 +212,16 @@ impl Database {
             |row| {
                 let layout_str: String = row.get(5)?;
                 let layout = ClipLayout::parse(&layout_str).unwrap_or(ClipLayout::Blur);
+                let backend_str: String = row.get(10)?;
+                let analysis_backend =
+                    AnalysisBackend::parse(&backend_str).unwrap_or(AnalysisBackend::Agy);
                 Ok(Settings {
                     channel: row.get(0)?,
                     poll_interval_sec: row.get::<_, i64>(1)? as u64,
+                    analysis_backend,
+                    agy_model: row.get(11)?,
                     gemini_model: row.get(2)?,
+                    full_hd_download: row.get::<_, i64>(12)? != 0,
                     min_clip_sec: row.get::<_, i64>(3)? as u32,
                     max_clip_sec: row.get::<_, i64>(4)? as u32,
                     default_layout: layout,
@@ -210,7 +252,10 @@ impl Database {
                 cam_x = ?7,
                 cam_y = ?8,
                 cam_w = ?9,
-                cam_h = ?10
+                cam_h = ?10,
+                analysis_backend = ?11,
+                agy_model = ?12,
+                full_hd_download = ?13
             WHERE id = 1
             ",
             params![
@@ -224,6 +269,9 @@ impl Database {
                 settings.camera_rect.y,
                 settings.camera_rect.w,
                 settings.camera_rect.h,
+                settings.analysis_backend.as_str(),
+                settings.agy_model,
+                i64::from(settings.full_hd_download),
             ],
         )?;
         Ok(())
@@ -249,10 +297,10 @@ impl Database {
         let mut enqueued = 0usize;
 
         for entry in entries {
-            let existing: Option<(i64, bool, String, bool)> = tx
+            let existing: Option<(i64, bool, bool, String, bool, Option<f64>)> = tx
                 .query_row(
                     "
-                    SELECT id, is_live, status, queued
+                    SELECT id, is_live, auto_pending, status, queued, duration_sec
                     FROM recordings
                     WHERE channel = ?1 AND kick_id = ?2
                     ",
@@ -261,20 +309,34 @@ impl Database {
                         Ok((
                             row.get(0)?,
                             row.get::<_, i64>(1)? != 0,
-                            row.get(2)?,
-                            row.get::<_, i64>(3)? != 0,
+                            row.get::<_, i64>(2)? != 0,
+                            row.get(3)?,
+                            row.get::<_, i64>(4)? != 0,
+                            row.get(5)?,
                         ))
                     },
                 )
                 .optional()?;
 
-            let eligible_for_auto =
-                is_auto_enqueue_eligible(entry.is_live, &entry.availability, entry.duration_sec);
-
             match existing {
                 None => {
                     discovered += 1;
+                    let eligible_for_auto = is_auto_enqueue_eligible(
+                        entry.is_live,
+                        &entry.availability,
+                        entry.duration_sec,
+                    );
                     let should_enqueue = !is_first_scan && eligible_for_auto;
+                    // Recordings already finished at the first scan are never pending.
+                    // Any recording seen live (even on the first scan) or newly discovered
+                    // after the first scan that isn't eligible yet becomes auto_pending.
+                    let auto_pending = if should_enqueue {
+                        false
+                    } else if is_first_scan {
+                        entry.is_live
+                    } else {
+                        true
+                    };
                     let queued_at = if should_enqueue { Some(now) } else { None };
                     let resume_step = if should_enqueue {
                         Some(PipelineStep::Downloading.as_str())
@@ -289,16 +351,16 @@ impl Database {
                         "
                         INSERT INTO recordings (
                             channel, kick_id, title, duration_sec, published_at,
-                            availability, is_live, status, queued, queued_at,
-                            resume_step, download_done, analysis_done,
+                            availability, is_live, auto_pending, status, queued, queued_at,
+                            resume_step, download_done, analysis_done, quota_resume_at,
                             progress_percent, progress_message, error_message,
                             created_at, updated_at
                         ) VALUES (
                             ?1, ?2, ?3, ?4, ?5,
-                            ?6, ?7, 'found', ?8, ?9,
-                            ?10, 0, 0,
+                            ?6, ?7, ?8, 'found', ?9, ?10,
+                            ?11, 0, 0, NULL,
                             0.0, '', NULL,
-                            ?11, ?11
+                            ?12, ?12
                         )
                         ",
                         params![
@@ -309,6 +371,7 @@ impl Database {
                             entry.published_at,
                             entry.availability,
                             i64::from(entry.is_live),
+                            i64::from(auto_pending),
                             i64::from(should_enqueue),
                             queued_at,
                             resume_step,
@@ -316,13 +379,21 @@ impl Database {
                         ],
                     )?;
                 }
-                Some((id, prev_is_live, status_str, prev_queued)) => {
+                Some((id, prev_is_live, prev_auto_pending, status_str, prev_queued, prev_dur)) => {
                     updated += 1;
-                    let finished_from_live = prev_is_live && !entry.is_live;
-                    let should_enqueue = finished_from_live
-                        && status_str == RecordingStatus::Found.as_str()
-                        && !prev_queued
-                        && eligible_for_auto;
+                    let effective_dur = entry.duration_sec.or(prev_dur);
+                    let eligible_for_auto =
+                        is_auto_enqueue_eligible(entry.is_live, &entry.availability, effective_dur);
+                    let is_found_un_queued =
+                        status_str == RecordingStatus::Found.as_str() && !prev_queued;
+                    let effective_pending = prev_auto_pending || prev_is_live || entry.is_live;
+                    let should_enqueue =
+                        is_found_un_queued && effective_pending && eligible_for_auto;
+                    let next_auto_pending = if should_enqueue || !is_found_un_queued {
+                        false
+                    } else {
+                        effective_pending
+                    };
 
                     if should_enqueue {
                         enqueued += 1;
@@ -334,6 +405,7 @@ impl Database {
                                 published_at = COALESCE(?3, published_at),
                                 availability = ?4,
                                 is_live = ?5,
+                                auto_pending = 0,
                                 queued = 1,
                                 queued_at = ?6,
                                 resume_step = COALESCE(resume_step, 'downloading'),
@@ -359,8 +431,9 @@ impl Database {
                                 published_at = COALESCE(?3, published_at),
                                 availability = ?4,
                                 is_live = ?5,
-                                updated_at = ?6
-                            WHERE id = ?7
+                                auto_pending = ?6,
+                                updated_at = ?7
+                            WHERE id = ?8
                             ",
                             params![
                                 entry.title,
@@ -368,6 +441,7 @@ impl Database {
                                 entry.published_at,
                                 entry.availability,
                                 i64::from(entry.is_live),
+                                i64::from(next_auto_pending),
                                 now,
                                 id,
                             ],
@@ -404,8 +478,8 @@ impl Database {
         let mut stmt = conn.prepare(
             "
             SELECT id, channel, kick_id, title, duration_sec, published_at,
-                   availability, is_live, status, queued, queued_at,
-                   resume_step, download_done, analysis_done,
+                   availability, is_live, auto_pending, status, queued, queued_at,
+                   resume_step, download_done, analysis_done, quota_resume_at,
                    progress_percent, progress_message, error_message,
                    created_at, updated_at
             FROM recordings
@@ -425,8 +499,8 @@ impl Database {
         conn.query_row(
             "
             SELECT id, channel, kick_id, title, duration_sec, published_at,
-                   availability, is_live, status, queued, queued_at,
-                   resume_step, download_done, analysis_done,
+                   availability, is_live, auto_pending, status, queued, queued_at,
+                   resume_step, download_done, analysis_done, quota_resume_at,
                    progress_percent, progress_message, error_message,
                    created_at, updated_at
             FROM recordings
@@ -446,8 +520,8 @@ impl Database {
             .query_row(
                 "
                 SELECT id, channel, kick_id, title, duration_sec, published_at,
-                       availability, is_live, status, queued, queued_at,
-                       resume_step, download_done, analysis_done,
+                       availability, is_live, auto_pending, status, queued, queued_at,
+                       resume_step, download_done, analysis_done, quota_resume_at,
                        progress_percent, progress_message, error_message,
                        created_at, updated_at
                 FROM recordings
@@ -476,6 +550,7 @@ impl Database {
                     "
                     UPDATE recordings SET
                         queued = 1,
+                        auto_pending = 0,
                         queued_at = ?1,
                         resume_step = COALESCE(resume_step, 'downloading'),
                         error_message = NULL,
@@ -507,8 +582,8 @@ impl Database {
         let updated = tx.query_row(
             "
             SELECT id, channel, kick_id, title, duration_sec, published_at,
-                   availability, is_live, status, queued, queued_at,
-                   resume_step, download_done, analysis_done,
+                   availability, is_live, auto_pending, status, queued, queued_at,
+                   resume_step, download_done, analysis_done, quota_resume_at,
                    progress_percent, progress_message, error_message,
                    created_at, updated_at
             FROM recordings
@@ -528,8 +603,8 @@ impl Database {
             .query_row(
                 "
                 SELECT id, channel, kick_id, title, duration_sec, published_at,
-                       availability, is_live, status, queued, queued_at,
-                       resume_step, download_done, analysis_done,
+                       availability, is_live, auto_pending, status, queued, queued_at,
+                       resume_step, download_done, analysis_done, quota_resume_at,
                        progress_percent, progress_message, error_message,
                        created_at, updated_at
                 FROM recordings
@@ -561,8 +636,10 @@ impl Database {
             UPDATE recordings SET
                 status = 'found',
                 queued = 1,
+                auto_pending = 0,
                 queued_at = ?1,
                 resume_step = ?2,
+                quota_resume_at = NULL,
                 error_message = NULL,
                 progress_message = 'Tekrar denemek için kuyruğa alındı',
                 updated_at = ?1
@@ -574,8 +651,8 @@ impl Database {
         let updated = tx.query_row(
             "
             SELECT id, channel, kick_id, title, duration_sec, published_at,
-                   availability, is_live, status, queued, queued_at,
-                   resume_step, download_done, analysis_done,
+                   availability, is_live, auto_pending, status, queued, queued_at,
+                   resume_step, download_done, analysis_done, quota_resume_at,
                    progress_percent, progress_message, error_message,
                    created_at, updated_at
             FROM recordings
@@ -598,8 +675,8 @@ impl Database {
             .query_row(
                 "
                 SELECT id, channel, kick_id, title, duration_sec, published_at,
-                       availability, is_live, status, queued, queued_at,
-                       resume_step, download_done, analysis_done,
+                       availability, is_live, auto_pending, status, queued, queued_at,
+                       resume_step, download_done, analysis_done, quota_resume_at,
                        progress_percent, progress_message, error_message,
                        created_at, updated_at
                 FROM recordings
@@ -628,8 +705,8 @@ impl Database {
             .query_row(
                 "
                 SELECT id, channel, kick_id, title, duration_sec, published_at,
-                       availability, is_live, status, queued, queued_at,
-                       resume_step, download_done, analysis_done,
+                       availability, is_live, auto_pending, status, queued, queued_at,
+                       resume_step, download_done, analysis_done, quota_resume_at,
                        progress_percent, progress_message, error_message,
                        created_at, updated_at
                 FROM recordings
@@ -672,8 +749,8 @@ impl Database {
         let claimed = tx.query_row(
             "
             SELECT id, channel, kick_id, title, duration_sec, published_at,
-                   availability, is_live, status, queued, queued_at,
-                   resume_step, download_done, analysis_done,
+                   availability, is_live, auto_pending, status, queued, queued_at,
+                   resume_step, download_done, analysis_done, quota_resume_at,
                    progress_percent, progress_message, error_message,
                    created_at, updated_at
             FROM recordings
@@ -706,6 +783,71 @@ impl Database {
             WHERE id = ?5
             ",
             params![status.as_str(), clamped, message, now, recording_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_quota_pause(
+        &self,
+        recording_id: i64,
+        resume_at_unix: i64,
+        percent: f64,
+        message: &str,
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        let clamped = percent.clamp(0.0, 100.0);
+        conn.execute(
+            "
+            UPDATE recordings SET
+                status = 'analyzing',
+                resume_step = 'analyzing',
+                quota_resume_at = ?1,
+                progress_percent = ?2,
+                progress_message = ?3,
+                error_message = NULL,
+                updated_at = ?4
+            WHERE id = ?5
+            ",
+            params![resume_at_unix, clamped, message, now, recording_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_quota_pause(&self, recording_id: i64) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "
+            UPDATE recordings SET
+                quota_resume_at = NULL,
+                updated_at = ?1
+            WHERE id = ?2
+            ",
+            params![now, recording_id],
+        )?;
+        Ok(())
+    }
+
+    /// Falls back from analyzing to downloading when the source file is missing,
+    /// while preserving stored analysis chunks and clips.
+    pub fn fallback_to_downloading(&self, recording_id: i64) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "
+            UPDATE recordings SET
+                download_done = 0,
+                status = 'downloading',
+                resume_step = 'downloading',
+                quota_resume_at = NULL,
+                progress_percent = 0.0,
+                progress_message = 'Kaynak video eksik, yeniden indiriliyor',
+                error_message = NULL,
+                updated_at = ?1
+            WHERE id = ?2
+            ",
+            params![now, recording_id],
         )?;
         Ok(())
     }
@@ -840,6 +982,7 @@ impl Database {
                     status = 'done',
                     resume_step = NULL,
                     queued = 0,
+                    quota_resume_at = NULL,
                     progress_percent = 100.0,
                     progress_message = 'Tamamlandı (uygun klip bulunamadı)',
                     error_message = NULL,
@@ -855,6 +998,7 @@ impl Database {
                     analysis_done = 1,
                     status = 'cutting',
                     resume_step = 'cutting',
+                    quota_resume_at = NULL,
                     progress_percent = 0.0,
                     progress_message = 'Klipler kesiliyor',
                     error_message = NULL,
@@ -868,7 +1012,7 @@ impl Database {
         let mut stmt = tx.prepare(
             "
             SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                   layout, cut_done, created_at, updated_at
+                   layout, cut_done, section_start_sec, section_end_sec, created_at, updated_at
             FROM clips
             WHERE recording_id = ?1
             ORDER BY start_sec ASC, id ASC
@@ -883,6 +1027,27 @@ impl Database {
 
         tx.commit()?;
         Ok(clips)
+    }
+
+    pub fn update_clip_section(
+        &self,
+        clip_id: i64,
+        section_start_sec: f64,
+        section_end_sec: f64,
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "
+            UPDATE clips SET
+                section_start_sec = ?1,
+                section_end_sec = ?2,
+                updated_at = ?3
+            WHERE id = ?4
+            ",
+            params![section_start_sec, section_end_sec, now, clip_id],
+        )?;
+        Ok(())
     }
 
     pub fn mark_clip_cut_done(&self, clip_id: i64) -> Result<()> {
@@ -904,6 +1069,7 @@ impl Database {
                 status = 'done',
                 resume_step = NULL,
                 queued = 0,
+                quota_resume_at = NULL,
                 progress_percent = 100.0,
                 progress_message = ?1,
                 error_message = NULL,
@@ -929,6 +1095,7 @@ impl Database {
                 status = 'failed',
                 resume_step = ?1,
                 queued = 0,
+                quota_resume_at = NULL,
                 error_message = ?2,
                 progress_message = 'Hata oluştu',
                 updated_at = ?3
@@ -947,7 +1114,7 @@ impl Database {
                 let mut stmt = conn.prepare(
                     "
                     SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                           layout, cut_done, created_at, updated_at
+                           layout, cut_done, section_start_sec, section_end_sec, created_at, updated_at
                     FROM clips
                     WHERE recording_id = ?1
                     ORDER BY start_sec ASC, id ASC
@@ -962,7 +1129,7 @@ impl Database {
                 let mut stmt = conn.prepare(
                     "
                     SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                           layout, cut_done, created_at, updated_at
+                           layout, cut_done, section_start_sec, section_end_sec, created_at, updated_at
                     FROM clips
                     ORDER BY created_at DESC, id DESC
                     ",
@@ -981,7 +1148,7 @@ impl Database {
         conn.query_row(
             "
             SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                   layout, cut_done, created_at, updated_at
+                   layout, cut_done, section_start_sec, section_end_sec, created_at, updated_at
             FROM clips
             WHERE id = ?1
             ",
@@ -999,9 +1166,14 @@ impl Database {
         end_sec: f64,
         layout: ClipLayout,
         title: Option<&str>,
+        section_range: Option<(f64, f64)>,
     ) -> Result<Clip> {
         let conn = self.lock()?;
         let now = Utc::now().timestamp();
+        let (sec_start, sec_end) = match section_range {
+            Some((s, e)) => (Some(s), Some(e)),
+            None => (None, None),
+        };
         match title {
             Some(new_title) => {
                 conn.execute(
@@ -1012,10 +1184,21 @@ impl Database {
                         layout = ?3,
                         title = ?4,
                         cut_done = 1,
-                        updated_at = ?5
-                    WHERE id = ?6
+                        section_start_sec = COALESCE(?5, section_start_sec),
+                        section_end_sec = COALESCE(?6, section_end_sec),
+                        updated_at = ?7
+                    WHERE id = ?8
                     ",
-                    params![start_sec, end_sec, layout.as_str(), new_title, now, clip_id],
+                    params![
+                        start_sec,
+                        end_sec,
+                        layout.as_str(),
+                        new_title,
+                        sec_start,
+                        sec_end,
+                        now,
+                        clip_id
+                    ],
                 )?;
             }
             None => {
@@ -1026,10 +1209,20 @@ impl Database {
                         end_sec = ?2,
                         layout = ?3,
                         cut_done = 1,
-                        updated_at = ?4
-                    WHERE id = ?5
+                        section_start_sec = COALESCE(?4, section_start_sec),
+                        section_end_sec = COALESCE(?5, section_end_sec),
+                        updated_at = ?6
+                    WHERE id = ?7
                     ",
-                    params![start_sec, end_sec, layout.as_str(), now, clip_id],
+                    params![
+                        start_sec,
+                        end_sec,
+                        layout.as_str(),
+                        sec_start,
+                        sec_end,
+                        now,
+                        clip_id
+                    ],
                 )?;
             }
         }
@@ -1037,7 +1230,7 @@ impl Database {
         conn.query_row(
             "
             SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                   layout, cut_done, created_at, updated_at
+                   layout, cut_done, section_start_sec, section_end_sec, created_at, updated_at
             FROM clips
             WHERE id = ?1
             ",
@@ -1054,6 +1247,21 @@ impl Database {
     }
 }
 
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !existing.iter().any(|c| c == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn is_auto_enqueue_eligible(is_live: bool, availability: &str, duration_sec: Option<f64>) -> bool {
     if is_live {
         return false;
@@ -1065,14 +1273,14 @@ fn is_auto_enqueue_eligible(is_live: bool, availability: &str, duration_sec: Opt
 }
 
 fn map_recording_row(row: &Row<'_>) -> rusqlite::Result<Recording> {
-    let status_str: String = row.get(8)?;
+    let status_str: String = row.get(9)?;
     let status = RecordingStatus::parse(&status_str).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e))
+        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e))
     })?;
-    let resume_step_opt: Option<String> = row.get(11)?;
+    let resume_step_opt: Option<String> = row.get(12)?;
     let resume_step = match resume_step_opt {
         Some(s) => Some(PipelineStep::parse(&s).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
+            rusqlite::Error::FromSqlConversionFailure(12, rusqlite::types::Type::Text, Box::new(e))
         })?),
         None => None,
     };
@@ -1086,17 +1294,19 @@ fn map_recording_row(row: &Row<'_>) -> rusqlite::Result<Recording> {
         published_at: row.get(5)?,
         availability: row.get(6)?,
         is_live: row.get::<_, i64>(7)? != 0,
+        auto_pending: row.get::<_, i64>(8)? != 0,
         status,
-        queued: row.get::<_, i64>(9)? != 0,
-        queued_at: row.get(10)?,
+        queued: row.get::<_, i64>(10)? != 0,
+        queued_at: row.get(11)?,
         resume_step,
-        download_done: row.get::<_, i64>(12)? != 0,
-        analysis_done: row.get::<_, i64>(13)? != 0,
-        progress_percent: row.get(14)?,
-        progress_message: row.get(15)?,
-        error_message: row.get(16)?,
-        created_at: row.get(17)?,
-        updated_at: row.get(18)?,
+        download_done: row.get::<_, i64>(13)? != 0,
+        analysis_done: row.get::<_, i64>(14)? != 0,
+        quota_resume_at: row.get(15)?,
+        progress_percent: row.get(16)?,
+        progress_message: row.get(17)?,
+        error_message: row.get(18)?,
+        created_at: row.get(19)?,
+        updated_at: row.get(20)?,
     })
 }
 
@@ -1116,7 +1326,120 @@ fn map_clip_row(row: &Row<'_>) -> rusqlite::Result<Clip> {
         score: row.get(6)?,
         layout,
         cut_done: row.get::<_, i64>(8)? != 0,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        section_start_sec: row.get(9)?,
+        section_end_sec: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_existing_v1_sqlite_database_with_additive_migrations() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy.db");
+
+        // Create a v1 schema without analysis_backend, agy_model, full_hd_download,
+        // auto_pending, quota_resume_at, section_start_sec, section_end_sec.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    channel TEXT NOT NULL,
+                    poll_interval_sec INTEGER NOT NULL,
+                    gemini_model TEXT NOT NULL,
+                    min_clip_sec INTEGER NOT NULL,
+                    max_clip_sec INTEGER NOT NULL,
+                    default_layout TEXT NOT NULL,
+                    cam_x REAL NOT NULL,
+                    cam_y REAL NOT NULL,
+                    cam_w REAL NOT NULL,
+                    cam_h REAL NOT NULL
+                );
+                INSERT INTO settings VALUES (1, 'eski_kanal', 300, 'gemini-2.5-flash', 20, 80, 'split', 0.1, 0.2, 0.3, 0.4);
+
+                CREATE TABLE channel_state (
+                    channel TEXT PRIMARY KEY,
+                    initial_scan_done INTEGER NOT NULL DEFAULT 0,
+                    last_scan_at INTEGER
+                );
+
+                CREATE TABLE recordings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel TEXT NOT NULL,
+                    kick_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    duration_sec REAL,
+                    published_at INTEGER,
+                    availability TEXT NOT NULL,
+                    is_live INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    queued INTEGER NOT NULL DEFAULT 0,
+                    queued_at INTEGER,
+                    resume_step TEXT,
+                    download_done INTEGER NOT NULL DEFAULT 0,
+                    analysis_done INTEGER NOT NULL DEFAULT 0,
+                    progress_percent REAL NOT NULL DEFAULT 0.0,
+                    progress_message TEXT NOT NULL DEFAULT '',
+                    error_message TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(channel, kick_id)
+                );
+                INSERT INTO recordings (
+                    channel, kick_id, title, duration_sec, published_at, availability,
+                    is_live, status, queued, queued_at, resume_step, download_done,
+                    analysis_done, progress_percent, progress_message, error_message,
+                    created_at, updated_at
+                ) VALUES (
+                    'eski_kanal', '11111111-1111-1111-1111-111111111111', 'Eski Kayıt',
+                    1800.0, 1700000000, 'public', 0, 'done', 0, NULL, NULL, 1, 1,
+                    100.0, 'Tamamlandı', NULL, 1700000000, 1700000000
+                );
+
+                CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+                    start_sec REAL NOT NULL,
+                    end_sec REAL NOT NULL,
+                    title TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    score INTEGER NOT NULL,
+                    layout TEXT NOT NULL,
+                    cut_done INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO clips (
+                    recording_id, start_sec, end_sec, title, reason, score,
+                    layout, cut_done, created_at, updated_at
+                ) VALUES (1, 10.0, 40.0, 'Eski Klip', 'Komik', 88, 'blur', 1, 1700000000, 1700000000);
+                ",
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).expect("open legacy DB");
+        let settings = db.get_settings().unwrap();
+        assert_eq!(settings.channel, "eski_kanal");
+        assert_eq!(settings.analysis_backend, AnalysisBackend::Agy);
+        assert_eq!(settings.agy_model, "");
+        assert!(!settings.full_hd_download);
+
+        let recs = db.list_recordings().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert!(!recs[0].auto_pending);
+        assert_eq!(recs[0].quota_resume_at, None);
+
+        let clips = db.list_clips(Some(recs[0].id)).unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].title, "Eski Klip");
+        assert_eq!(clips[0].section_start_sec, None);
+        assert_eq!(clips[0].section_end_sec, None);
+    }
 }

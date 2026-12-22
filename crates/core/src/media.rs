@@ -3,10 +3,14 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use tracing::warn;
+
 use crate::error::{CoreError, Result};
 use crate::models::ClipLayout;
 use crate::process::{run_command_capture, ToolPaths, DEFAULT_STDERR_TAIL_BYTES};
 use crate::settings::CameraRect;
+
+pub const MAX_ANALYSIS_PART_BYTES: u64 = 14 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaInfo {
@@ -161,6 +165,172 @@ impl FfmpegMedia {
         }
 
         tokio::fs::rename(&tmp_dest, final_dest).await?;
+        Ok(())
+    }
+
+    /// Encodes a 20-minute (or shorter) analysis part directly from the source video
+    /// (no full proxy) using accurate seek & re-encode so t=0 matches `start_sec`.
+    /// Enforces the 14 MB limit by retrying with higher CRF and 270p, then erroring.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn encode_analysis_part(
+        &self,
+        source: &Path,
+        info: &MediaInfo,
+        tmp_dest: &Path,
+        final_dest: &Path,
+        start_sec: f64,
+        duration_sec: f64,
+    ) -> Result<()> {
+        self.encode_analysis_part_with_limit(
+            source,
+            info,
+            tmp_dest,
+            final_dest,
+            start_sec,
+            duration_sec,
+            MAX_ANALYSIS_PART_BYTES,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn encode_analysis_part_with_limit(
+        &self,
+        source: &Path,
+        info: &MediaInfo,
+        tmp_dest: &Path,
+        final_dest: &Path,
+        start_sec: f64,
+        duration_sec: f64,
+        max_bytes: u64,
+    ) -> Result<()> {
+        if let Some(parent) = final_dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if let Some(parent) = tmp_dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        // Pass 1: 1 fps (capped at 360p if source is taller), libx264 veryfast crf 32 -g 5, aac 24k 16 kHz mono, +faststart.
+        let vf_pass1 = if info.height > 360 {
+            "fps=1,scale=-2:360"
+        } else {
+            "fps=1"
+        };
+        self.run_analysis_part_ffmpeg(
+            source,
+            info.has_audio,
+            tmp_dest,
+            start_sec,
+            duration_sec,
+            vf_pass1,
+            32,
+        )
+        .await?;
+
+        let size_pass1 = tokio::fs::metadata(tmp_dest).await?.len();
+        if size_pass1 > max_bytes {
+            warn!(
+                size_bytes = size_pass1,
+                max_bytes,
+                "Analiz parçası boyut sınırını aştı, 270p ve daha yüksek CRF ile yeniden kodlanıyor"
+            );
+            let vf_pass2 = if info.height > 270 {
+                "fps=1,scale=-2:270"
+            } else {
+                "fps=1"
+            };
+            self.run_analysis_part_ffmpeg(
+                source,
+                info.has_audio,
+                tmp_dest,
+                start_sec,
+                duration_sec,
+                vf_pass2,
+                38,
+            )
+            .await?;
+
+            let size_pass2 = tokio::fs::metadata(tmp_dest).await?.len();
+            if size_pass2 > max_bytes {
+                let _ = tokio::fs::remove_file(tmp_dest).await;
+                let size_mb = (size_pass2 as f64) / (1024.0 * 1024.0);
+                let max_mb = (max_bytes as f64) / (1024.0 * 1024.0);
+                return Err(CoreError::Internal(format!(
+                    "Analiz parçası {max_mb:.1} MB sınırını aşıyor ({size_mb:.1} MB)."
+                )));
+            }
+        }
+
+        tokio::fs::rename(tmp_dest, final_dest).await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_analysis_part_ffmpeg(
+        &self,
+        source: &Path,
+        has_audio: bool,
+        tmp_dest: &Path,
+        start_sec: f64,
+        duration_sec: f64,
+        video_filter: &str,
+        crf: u32,
+    ) -> Result<()> {
+        let mut args: Vec<OsString> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-ss".into(),
+            format!("{start_sec:.3}").into(),
+            "-i".into(),
+            source.as_os_str().to_os_string(),
+            "-t".into(),
+            format!("{duration_sec:.3}").into(),
+            "-vf".into(),
+            video_filter.into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "veryfast".into(),
+            "-crf".into(),
+            crf.to_string().into(),
+            "-g".into(),
+            "5".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+        ];
+
+        if has_audio {
+            args.extend([
+                OsString::from("-c:a"),
+                OsString::from("aac"),
+                OsString::from("-b:a"),
+                OsString::from("24k"),
+                OsString::from("-ar"),
+                OsString::from("16000"),
+                OsString::from("-ac"),
+                OsString::from("1"),
+            ]);
+        } else {
+            args.push("-an".into());
+        }
+
+        args.extend([
+            OsString::from("-movflags"),
+            OsString::from("+faststart"),
+            OsString::from("-f"),
+            OsString::from("mp4"),
+            tmp_dest.as_os_str().to_os_string(),
+        ]);
+
+        let out = run_command_capture(&self.ffmpeg_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+        if !out.success {
+            let _ = tokio::fs::remove_file(tmp_dest).await;
+            return Err(classify_ffmpeg_error(out.status_code, &out.stderr_tail));
+        }
+
         Ok(())
     }
 

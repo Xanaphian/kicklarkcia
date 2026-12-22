@@ -11,7 +11,7 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
 use kicklarkcia_core::{ApiKeySource, CoreService};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::api::{RecutState, ToolsStatus, WebEvent};
 use crate::security::security_middleware;
@@ -27,6 +27,7 @@ pub struct AppState {
     pub tools_status: Arc<RwLock<ToolsStatus>>,
     pub recut_states: Arc<RwLock<HashMap<i64, RecutState>>>,
     pub web_events_tx: broadcast::Sender<WebEvent>,
+    pub shutdown_tx: watch::Sender<bool>,
 }
 
 impl AppState {
@@ -36,6 +37,17 @@ impl AppState {
         api_key_source: ApiKeySource,
         tools_status: ToolsStatus,
     ) -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        Self::with_shutdown(core, port, api_key_source, tools_status, shutdown_tx)
+    }
+
+    pub fn with_shutdown(
+        core: Arc<CoreService>,
+        port: u16,
+        api_key_source: ApiKeySource,
+        tools_status: ToolsStatus,
+        shutdown_tx: watch::Sender<bool>,
+    ) -> Self {
         let (web_events_tx, _) = broadcast::channel(64);
         Self {
             core,
@@ -44,6 +56,7 @@ impl AppState {
             tools_status: Arc::new(RwLock::new(tools_status)),
             recut_states: Arc::new(RwLock::new(HashMap::new())),
             web_events_tx,
+            shutdown_tx,
         }
     }
 }

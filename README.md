@@ -1,37 +1,29 @@
 # kicklarkcia
 
-`kicklarkcia`, bir Kick kanalındaki (varsayılan `kick.com/larkcia`) yayın bittiğinde kaydı indirir, Gemini ile analiz ederek öne çıkan sohbet, tepki ve komik anları bulur, 1080x1920 dikey MP4 kliplere böler ve yerel web arayüzünde sunar.
+`kicklarkcia`, bir Kick kanalındaki (varsayılan `kick.com/larkcia`) yayın bittiğinde kaydı indirir, bilgisayarda oturumu açık Antigravity CLI (`agy`) ile analiz ederek öne çıkan sohbet, tepki ve komik anları bulur, 1080x1920 dikey MP4 kliplere böler ve yerel web arayüzünde sunar.
+
+Varsayılan modda **API anahtarı gerekmez**. Kaydın tamamı analiz için yalnızca 360p indirilir; 1080p yalnızca seçilen kliplerin kesildiği kısa aralıklar için indirilir (istenirse Ayarlar'dan "Tüm yayını 1080p indir" açılabilir).
 
 Klipler hiçbir platformda kendiliğinden paylaşılmaz; inceleme, başlangıç/bitiş düzeltme, düzen değiştirme (`blur` veya `split`), indirme ve silme işlemleri tamamen yerel web arayüzünden yapılır.
 
 ## Gereksinimler
 
 - **Rust** araç takımı (`cargo`, `rustc`, edition 2021)
+- **Antigravity CLI (`agy`)** (`PATH` içinde kurulu ve oturumu açık) — API anahtarı gerekmez
 - **yt-dlp** (`curl-cffi` desteğiyle birlikte, `PATH` içinde)
 - **ffmpeg** ve **ffprobe** (`PATH` içinde)
-- **Gemini API anahtarı** (`GEMINI_API_KEY` ortam değişkeni)
 
-Eksik bir araç veya eksik `GEMINI_API_KEY` durumunda sunucu yine de açılır ve eksikler arayüzün üst kısmında uyarı olarak gösterilir.
+Eksik bir araç durumunda sunucu yine de açılır ve eksikler arayüzün üst kısmında uyarı olarak gösterilir.
 
-## Windows'ta `GEMINI_API_KEY` ayarlama (dosyaya yazmadan)
+## Antigravity (`agy`) oturumu açma
 
-API anahtarını proje klasörüne, `.env` dosyasına veya koda **yazmayın**. Windows'ta yalnızca kendi kullanıcınız için ortam değişkeni olarak tanımlayabilirsiniz:
-
-**Kalıcı olarak kullanıcı ortam değişkenine eklemek için (PowerShell):**
+Varsayılan analiz yöntemi `agy` olduğu için `GEMINI_API_KEY` tanımlamanıza gerek yoktur. İlk kullanımdan önce terminalde bir kez şu komutu çalıştırıp hesabınızla giriş yapmanız yeterlidir:
 
 ```powershell
-[Environment]::SetEnvironmentVariable("GEMINI_API_KEY", "BURAYA_ANAHTARINIZ", "User")
+agy
 ```
 
-Bu komuttan sonra yeni bir terminal açtığınızda `GEMINI_API_KEY` otomatik olarak kullanılabilir olur.
-
-**Yalnızca açık olan PowerShell oturumu için ayarlamak isterseniz:**
-
-```powershell
-$env:GEMINI_API_KEY = "BURAYA_ANAHTARINIZ"
-```
-
-Anahtar yalnızca bellekten okunur; veritabanına, loglara veya web yanıtlarına yazılmaz.
+Oturum açık olduğu sürece `kicklarkcia` 20 dakikalık düşük boyutlu parçaları `agy` ile izletir. Kota dolduğunda iş hata vermez; durum `Analiz ediliyor (Kota bekleniyor)` olarak bekler ve sıfırlanma saatinde kaldığı parçadan devam eder.
 
 ## Başlatma
 
@@ -61,9 +53,10 @@ cargo run --release -p kicklarkcia-web
 Varsayılan olarak tüm çalışma verileri `data/` klasörü altında (veya `KICKLARKCIA_DATA` ile belirtilen klasörde) tutulur:
 
 - `data/kicklarkcia.db`: Yayın durumları, analiz sonuçları, klip kayıtları ve ayarlar (SQLite)
-- `data/videos/`: İndirilen kaynak yayın videoları (otomatik silinmez)
+- `data/videos/`: İndirilen kaynak yayın videoları (varsayılan 360p; otomatik silinmez)
+- `data/sections/`: Klip kesimi ve yeniden kesim için indirilen 1080p klip bölümleri (klip silinince temizlenir)
 - `data/clips/`: Kesilen 1080x1920 dikey MP4 klipler
-- `data/work/`: Analiz sırasında kullanılan geçici 360p kopyalar ve parçalar (iş bitince temizlenir)
+- `data/work/`: Analiz sırasında kullanılan geçici parçalar (iş bitince temizlenir)
 
 ## Güvenlik notları
 
@@ -71,3 +64,23 @@ Varsayılan olarak tüm çalışma verileri `data/` klasörü altında (veya `KI
 - Tüm isteklerde `Host` başlığı (`127.0.0.1:<port>` veya `localhost:<port>`) doğrulanır.
 - Durum değiştiren (`POST`, `PUT`, `DELETE`) isteklerde aynı yerel `Origin` başlığı zorunludur.
 - Video ve indirme dosya yolları istek parametresinden değil, yalnızca veritabanı kimliğinden türetilir.
+
+## İsteğe bağlı: Gemini API modu (`GEMINI_API_KEY`)
+
+`agy` yerine doğrudan Gemini HTTP API kullanmak isterseniz, Ayarlar sekmesinden **Analiz yöntemi** seçeneğini **Gemini API** olarak değiştirebilir ve `GEMINI_API_KEY` ortam değişkenini tanımlayabilirsiniz.
+
+API anahtarını proje klasörüne, `.env` dosyasına veya koda **yazmayın**. Windows'ta yalnızca kendi kullanıcınız için ortam değişkeni olarak tanımlayabilirsiniz:
+
+**Kalıcı olarak kullanıcı ortam değişkenine eklemek için (PowerShell):**
+
+```powershell
+[Environment]::SetEnvironmentVariable("GEMINI_API_KEY", "BURAYA_ANAHTARINIZ", "User")
+```
+
+**Yalnızca açık olan PowerShell oturumu için:**
+
+```powershell
+$env:GEMINI_API_KEY = "BURAYA_ANAHTARINIZ"
+```
+
+Anahtar yalnızca bellekten okunur; veritabanına, loglara veya web yanıtlarına yazılmaz.

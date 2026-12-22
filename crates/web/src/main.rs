@@ -66,7 +66,11 @@ async fn main() -> ExitCode {
 
     let tools_status = check_tools(&tools_cfg).await;
     let has_key = api_key_source.resolve().is_ok();
-    let warnings = build_startup_warnings(has_key, &tools_status);
+    let backend = core
+        .get_settings()
+        .map(|s| s.analysis_backend)
+        .unwrap_or_default();
+    let warnings = build_startup_warnings(backend, has_key, &tools_status);
 
     println!("kicklarkcia arayüzü hazır: http://127.0.0.1:{bound_port}");
     println!("Veri klasörü: {}", data_dir.display());
@@ -75,10 +79,16 @@ async fn main() -> ExitCode {
         eprintln!("Uyarı: {warning}");
     }
 
-    let state = AppState::new(core.clone(), bound_port, api_key_source, tools_status);
-    let router = build_router(state);
-
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let state = AppState::with_shutdown(
+        core.clone(),
+        bound_port,
+        api_key_source,
+        tools_status,
+        shutdown_tx.clone(),
+    );
+    let router = build_router(state);
 
     let worker_core = core.clone();
     let worker_rx = shutdown_rx.clone();

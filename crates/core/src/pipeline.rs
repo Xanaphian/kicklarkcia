@@ -1,28 +1,38 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use tokio::sync::{broadcast, watch, Mutex, Notify};
 use tracing::{error, info, warn};
 
+use crate::agy::{
+    format_quota_pause_message, AgyAnalyzer, AgyConfig, AgyRunner, AnalysisChunkInput, Analyzer,
+    ChunkAnalysisOutcome, GeminiApiAnalyzer, ProcessAgyRunner, DEFAULT_AGY_MAX_RETRIES,
+    DEFAULT_AGY_MIN_INTERVAL, DEFAULT_AGY_OUTER_TIMEOUT, DEFAULT_AGY_USAGE_TIMEOUT,
+    DEFAULT_QUOTA_UNKNOWN_WAIT,
+};
 use crate::analysis::{
     dedupe_candidates, plan_chunks_with_params, DEFAULT_CHUNK_DURATION_SEC,
     DEFAULT_CHUNK_OVERLAP_SEC,
 };
 use crate::db::Database;
-use crate::disk::{ensure_disk_space, DiskSpaceChecker, OsDiskSpaceChecker};
+use crate::disk::{ensure_disk_space_for_mode, DiskSpaceChecker, OsDiskSpaceChecker};
 use crate::error::{CoreError, Result};
 use crate::gemini::{ApiKeySource, GeminiClient, RetryConfig, DEFAULT_GEMINI_BASE_URL};
 use crate::kick::{KickClient, YtDlpKickClient};
-use crate::media::FfmpegMedia;
+use crate::media::{FfmpegMedia, MediaInfo};
 use crate::models::{
     Clip, ClipCandidate, ClipEdit, PipelineStep, ProgressEvent, Recording, RecordingStatus,
     ScanResult,
 };
 use crate::process::ToolPaths;
-use crate::settings::{validate_clip_times, Settings};
+use crate::settings::{validate_clip_times, AnalysisBackend, Settings};
+
+const SECTION_PADDING_SEC: f64 = 5.0;
+const SECTION_DURATION_TOLERANCE_SEC: f64 = 2.0;
 
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
@@ -33,6 +43,11 @@ pub struct CoreConfig {
     pub api_key_source: ApiKeySource,
     pub chunk_duration_sec: f64,
     pub chunk_overlap_sec: f64,
+    pub agy_min_interval: Duration,
+    pub agy_outer_timeout: Duration,
+    pub agy_usage_timeout: Duration,
+    pub agy_unknown_quota_wait: Duration,
+    pub agy_max_retries: usize,
 }
 
 impl CoreConfig {
@@ -45,6 +60,11 @@ impl CoreConfig {
             api_key_source: ApiKeySource::Env,
             chunk_duration_sec: DEFAULT_CHUNK_DURATION_SEC,
             chunk_overlap_sec: DEFAULT_CHUNK_OVERLAP_SEC,
+            agy_min_interval: DEFAULT_AGY_MIN_INTERVAL,
+            agy_outer_timeout: DEFAULT_AGY_OUTER_TIMEOUT,
+            agy_usage_timeout: DEFAULT_AGY_USAGE_TIMEOUT,
+            agy_unknown_quota_wait: DEFAULT_QUOTA_UNKNOWN_WAIT,
+            agy_max_retries: DEFAULT_AGY_MAX_RETRIES,
         }
     }
 }
@@ -55,8 +75,8 @@ pub struct CoreService {
     kick: Arc<dyn KickClient>,
     disk: Arc<dyn DiskSpaceChecker>,
     media: FfmpegMedia,
-    gemini: GeminiClient,
-    api_key_source: ApiKeySource,
+    agy_analyzer: Arc<dyn Analyzer>,
+    gemini_analyzer: Arc<dyn Analyzer>,
     chunk_duration_sec: f64,
     chunk_overlap_sec: f64,
     job_lock: Arc<Mutex<()>>,
@@ -79,15 +99,50 @@ impl CoreService {
         kick: Arc<dyn KickClient>,
         disk: Arc<dyn DiskSpaceChecker>,
     ) -> Result<Self> {
+        let agy_runner: Arc<dyn AgyRunner> = Arc::new(ProcessAgyRunner);
+        Self::with_dependencies_and_agy_runner(config, kick, disk, agy_runner)
+    }
+
+    pub fn with_dependencies_and_agy_runner(
+        config: CoreConfig,
+        kick: Arc<dyn KickClient>,
+        disk: Arc<dyn DiskSpaceChecker>,
+        agy_runner: Arc<dyn AgyRunner>,
+    ) -> Result<Self> {
+        let agy_config = AgyConfig {
+            agy_path: config.tools.agy.clone(),
+            min_interval: config.agy_min_interval,
+            outer_timeout: config.agy_outer_timeout,
+            usage_timeout: config.agy_usage_timeout,
+            unknown_quota_wait: config.agy_unknown_quota_wait,
+            max_validation_retries: config.agy_max_retries,
+        };
+        let agy_analyzer: Arc<dyn Analyzer> = Arc::new(AgyAnalyzer::new(agy_config, agy_runner));
+        let gemini_client =
+            GeminiClient::new(config.gemini_base_url.clone(), config.gemini_retry.clone())?;
+        let gemini_analyzer: Arc<dyn Analyzer> = Arc::new(GeminiApiAnalyzer::new(
+            gemini_client,
+            config.api_key_source.clone(),
+        ));
+        Self::with_analyzers(config, kick, disk, agy_analyzer, gemini_analyzer)
+    }
+
+    pub fn with_analyzers(
+        config: CoreConfig,
+        kick: Arc<dyn KickClient>,
+        disk: Arc<dyn DiskSpaceChecker>,
+        agy_analyzer: Arc<dyn Analyzer>,
+        gemini_analyzer: Arc<dyn Analyzer>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir)?;
         std::fs::create_dir_all(config.data_dir.join("videos"))?;
         std::fs::create_dir_all(config.data_dir.join("work"))?;
         std::fs::create_dir_all(config.data_dir.join("clips"))?;
+        std::fs::create_dir_all(config.data_dir.join("sections"))?;
 
         let db_path = config.data_dir.join("kicklarkcia.db");
         let db = Database::open(&db_path)?;
         let media = FfmpegMedia::new(&config.tools);
-        let gemini = GeminiClient::new(config.gemini_base_url, config.gemini_retry)?;
         let (progress_tx, _) = broadcast::channel(64);
 
         Ok(Self {
@@ -96,8 +151,8 @@ impl CoreService {
             kick,
             disk,
             media,
-            gemini,
-            api_key_source: config.api_key_source,
+            agy_analyzer,
+            gemini_analyzer,
             chunk_duration_sec: config.chunk_duration_sec,
             chunk_overlap_sec: config.chunk_overlap_sec,
             job_lock: Arc::new(Mutex::new(())),
@@ -162,6 +217,15 @@ impl CoreService {
         Ok(self.clip_path_for_id(clip.id))
     }
 
+    /// Returns the filesystem path of a cached 1080p section, derived strictly from the clip ID.
+    pub fn section_file_path(&self, clip_id: i64) -> Result<PathBuf> {
+        let clip = self
+            .db
+            .get_clip(clip_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Klip bulunamadı (id={clip_id}).")))?;
+        Ok(self.section_path_for_id(clip.id))
+    }
+
     /// Returns the filesystem path of a source recording, derived strictly from its numeric DB ID.
     pub fn recording_file_path(&self, recording_id: i64) -> Result<PathBuf> {
         let rec = self
@@ -171,7 +235,8 @@ impl CoreService {
         Ok(self.video_path_for_id(rec.id))
     }
 
-    /// Validates new clip times against the source video length, recuts into a temp file
+    /// Validates new clip times, reuses/fetches the 1080p section (in default mode) or uses the
+    /// full 1080p source (when `full_hd_download` is enabled), encodes into a temp file
     /// (keeping the existing clip playable while encoding), then atomically replaces it.
     pub async fn edit_and_recut_clip(&self, clip_id: i64, edit: ClipEdit) -> Result<Clip> {
         let _guard = self.recut_lock.lock().await;
@@ -180,6 +245,10 @@ impl CoreService {
             .db
             .get_clip(clip_id)?
             .ok_or_else(|| CoreError::NotFound(format!("Klip bulunamadı (id={clip_id}).")))?;
+
+        let recording = self.db.get_recording(clip.recording_id)?.ok_or_else(|| {
+            CoreError::NotFound(format!("Kayıt bulunamadı (id={}).", clip.recording_id))
+        })?;
 
         let clean_title = match edit.title {
             Some(raw) => {
@@ -194,16 +263,6 @@ impl CoreService {
             None => None,
         };
 
-        let source_path = self.video_path_for_id(clip.recording_id);
-        if !source_path.exists() {
-            return Err(CoreError::NotFound(
-                "Kaynak video dosyası bulunamadığı için klip yeniden kesilemiyor.".to_string(),
-            ));
-        }
-
-        let info = self.media.probe(&source_path).await?;
-        validate_clip_times(edit.start_sec, edit.end_sec, info.duration_sec)?;
-
         let settings = self.db.get_settings()?;
         let final_path = self.clip_path_for_id(clip.id);
         let nonce = self.recut_nonce.fetch_add(1, Ordering::Relaxed);
@@ -212,18 +271,136 @@ impl CoreService {
             .join("clips")
             .join(format!("{}.recut.{nonce}.tmp.mp4", clip.id));
 
-        self.media
-            .cut_clip(
-                &source_path,
-                &info,
-                &tmp_path,
-                &final_path,
+        if settings.full_hd_download {
+            let source_path = self.video_path_for_id(clip.recording_id);
+            if !source_path.exists() {
+                return Err(CoreError::NotFound(
+                    "Kaynak video dosyası bulunamadığı için klip yeniden kesilemiyor.".to_string(),
+                ));
+            }
+
+            let info = self.media.probe(&source_path).await?;
+            validate_clip_times(edit.start_sec, edit.end_sec, info.duration_sec)?;
+
+            self.media
+                .cut_clip(
+                    &source_path,
+                    &info,
+                    &tmp_path,
+                    &final_path,
+                    edit.start_sec,
+                    edit.end_sec,
+                    edit.layout,
+                    settings.camera_rect,
+                )
+                .await?;
+
+            return self.db.update_clip_after_recut(
+                clip.id,
                 edit.start_sec,
                 edit.end_sec,
                 edit.layout,
+                clean_title.as_deref(),
+                None,
+            );
+        }
+
+        // Default mode: reuse stored 1080p section if it covers the new range, else fetch new range.
+        let video_duration = match recording.duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
+            Some(d) => Some(d),
+            None => {
+                let source_path = self.video_path_for_id(clip.recording_id);
+                if source_path.exists() {
+                    self.media
+                        .probe(&source_path)
+                        .await
+                        .ok()
+                        .map(|i| i.duration_sec)
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(dur) = video_duration {
+            validate_clip_times(edit.start_sec, edit.end_sec, dur)?;
+        } else {
+            validate_clip_times_without_upper_bound(edit.start_sec, edit.end_sec)?;
+        }
+
+        let section_path = self.section_path_for_id(clip.id);
+        let reused_section = self
+            .try_reuse_existing_section(&clip, &section_path, edit.start_sec, edit.end_sec)
+            .await;
+
+        if let Some((sec_info, sec_start)) = reused_section {
+            let (rel_start, rel_end) = compute_section_offsets(
+                edit.start_sec,
+                edit.end_sec,
+                sec_start,
+                sec_info.duration_sec,
+            );
+            self.media
+                .cut_clip(
+                    &section_path,
+                    &sec_info,
+                    &tmp_path,
+                    &final_path,
+                    rel_start,
+                    rel_end,
+                    edit.layout,
+                    settings.camera_rect,
+                )
+                .await?;
+
+            return self.db.update_clip_after_recut(
+                clip.id,
+                edit.start_sec,
+                edit.end_sec,
+                edit.layout,
+                clean_title.as_deref(),
+                None,
+            );
+        }
+
+        // Fetch a new padded section into data/work/... temp, cut into tmp clip first (old clip stays playable),
+        // then atomically replace both the section file and clip file.
+        let (sec_start, sec_end) =
+            compute_padded_section_range(edit.start_sec, edit.end_sec, video_duration);
+        let (tmp_section_path, sec_info) = self
+            .fetch_and_verify_section(&recording, clip.id, sec_start, sec_end)
+            .await?;
+
+        let (rel_start, rel_end) = compute_section_offsets(
+            edit.start_sec,
+            edit.end_sec,
+            sec_start,
+            sec_info.duration_sec,
+        );
+
+        let cut_res = self
+            .media
+            .cut_clip(
+                &tmp_section_path,
+                &sec_info,
+                &tmp_path,
+                &final_path,
+                rel_start,
+                rel_end,
+                edit.layout,
                 settings.camera_rect,
             )
-            .await?;
+            .await;
+
+        if let Err(err) = cut_res {
+            let _ = tokio::fs::remove_file(&tmp_section_path).await;
+            return Err(err);
+        }
+
+        if let Some(parent) = section_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::rename(&tmp_section_path, &section_path).await?;
 
         self.db.update_clip_after_recut(
             clip.id,
@@ -231,22 +408,27 @@ impl CoreService {
             edit.end_sec,
             edit.layout,
             clean_title.as_deref(),
+            Some((sec_start, sec_end)),
         )
     }
 
     pub async fn delete_clip(&self, clip_id: i64) -> Result<()> {
+        let _guard = self.recut_lock.lock().await;
+
         let existed = self.db.delete_clip(clip_id)?;
         if !existed {
             return Err(CoreError::NotFound(format!(
                 "Klip bulunamadı (id={clip_id})."
             )));
         }
-        let path = self.clip_path_for_id(clip_id);
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(CoreError::Io(e)),
-        }
+
+        let clip_path = self.clip_path_for_id(clip_id);
+        remove_file_if_exists(&clip_path).await?;
+
+        let section_path = self.section_path_for_id(clip_id);
+        remove_file_if_exists(&section_path).await?;
+
+        Ok(())
     }
 
     // ---- Progress API ----
@@ -309,16 +491,24 @@ impl CoreService {
     }
 
     /// Continuously runs the single-job worker loop until `shutdown` signals `true`.
+    /// Shutdown cancels any in-flight job immediately so the process exits cleanly
+    /// while leaving DB state resumable.
     pub async fn run_worker_loop(&self, mut shutdown: watch::Receiver<bool>) {
         loop {
             if *shutdown.borrow() {
                 break;
             }
 
-            match self.process_next_job().await {
-                Ok(Some(_)) => continue,
-                Ok(None) => {}
-                Err(err) => {
+            let job_outcome = tokio::select! {
+                res = self.process_next_job() => Some(res),
+                _ = wait_for_shutdown(&mut shutdown) => None,
+            };
+
+            match job_outcome {
+                None => break,
+                Some(Ok(Some(_))) => continue,
+                Some(Ok(None)) => {}
+                Some(Err(err)) => {
                     error!(error = %err, "İşçi döngüsünde beklenmeyen hata");
                 }
             }
@@ -326,24 +516,30 @@ impl CoreService {
             tokio::select! {
                 _ = self.work_notify.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
-                }
+                _ = wait_for_shutdown(&mut shutdown) => break,
             }
         }
     }
 
     /// Continuously scans the configured channel on the configured poll interval until `shutdown` signals `true`.
+    /// Shutdown cancels any in-flight scan immediately.
     pub async fn run_scanner_loop(&self, mut shutdown: watch::Receiver<bool>) {
         loop {
             if *shutdown.borrow() {
                 break;
             }
 
-            if let Err(err) = self.scan_channel().await {
-                warn!(error = %err, "Kanal taraması başarısız oldu");
+            let scan_outcome = tokio::select! {
+                res = self.scan_channel() => Some(res),
+                _ = wait_for_shutdown(&mut shutdown) => None,
+            };
+
+            match scan_outcome {
+                None => break,
+                Some(Err(err)) => {
+                    warn!(error = %err, "Kanal taraması başarısız oldu");
+                }
+                Some(Ok(_)) => {}
             }
 
             let wait_sec = self
@@ -354,11 +550,7 @@ impl CoreService {
 
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(wait_sec)) => {}
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
-                }
+                _ = wait_for_shutdown(&mut shutdown) => break,
             }
         }
     }
@@ -374,6 +566,26 @@ impl CoreService {
         }
 
         if *current_step == PipelineStep::Analyzing {
+            // If source video is missing at analyzing, fall back to downloading while
+            // keeping stored analysis chunks and clips intact.
+            let source_path = self.video_path_for_id(recording.id);
+            if !source_path.exists() {
+                warn!(
+                    recording_id = recording.id,
+                    "Analiz adımında kaynak video eksik, indirme adımına geri dönülüyor"
+                );
+                self.db.fallback_to_downloading(recording.id)?;
+                self.emit_progress(
+                    recording.id,
+                    RecordingStatus::Downloading,
+                    0.0,
+                    "Kaynak video eksik, yeniden indiriliyor".to_string(),
+                );
+                *current_step = PipelineStep::Downloading;
+                self.step_download(recording).await?;
+                *current_step = PipelineStep::Analyzing;
+            }
+
             let has_clips = self.step_analyze(recording).await?;
             if !has_clips {
                 self.cleanup_work_dir(recording.id).await;
@@ -425,8 +637,14 @@ impl CoreService {
             return Err(CoreError::PrivateRecording);
         }
 
+        let settings = self.db.get_settings()?;
         let videos_dir = self.data_dir.join("videos");
-        ensure_disk_space(&*self.disk, &videos_dir, recording.duration_sec)?;
+        ensure_disk_space_for_mode(
+            &*self.disk,
+            &videos_dir,
+            recording.duration_sec,
+            settings.full_hd_download,
+        )?;
 
         self.emit_and_store_progress(
             recording.id,
@@ -466,6 +684,7 @@ impl CoreService {
                 &recording.channel,
                 &recording.kick_id,
                 &tmp_path,
+                settings.full_hd_download,
                 on_progress,
             )
             .await?;
@@ -491,8 +710,28 @@ impl CoreService {
     }
 
     async fn step_analyze(&self, recording: &Recording) -> Result<bool> {
-        // Resolve API key first so a missing key gives a clear retryable Turkish error while keeping the download.
-        let api_key = self.api_key_source.resolve()?;
+        let settings = self.db.get_settings()?;
+
+        // Honor any persisted quota pause surviving a restart before running agy.
+        if settings.analysis_backend == AnalysisBackend::Agy {
+            let latest_rec = self.db.get_recording(recording.id)?;
+            if let Some(resume_unix) = latest_rec.and_then(|r| r.quota_resume_at) {
+                if let Some(resume_at) = DateTime::<Utc>::from_timestamp(resume_unix, 0) {
+                    let now = Utc::now();
+                    if resume_at > now {
+                        let msg = format_quota_pause_message(resume_at);
+                        let pct = recording.progress_percent;
+                        self.db
+                            .set_quota_pause(recording.id, resume_unix, pct, &msg)?;
+                        self.emit_progress(recording.id, RecordingStatus::Analyzing, pct, msg);
+                        if let Ok(wait_dur) = (resume_at - now).to_std() {
+                            tokio::time::sleep(wait_dur).await;
+                        }
+                    }
+                }
+                self.db.clear_quota_pause(recording.id)?;
+            }
+        }
 
         let source_path = self.video_path_for_id(recording.id);
         if !source_path.exists() {
@@ -501,7 +740,6 @@ impl CoreService {
             ));
         }
 
-        let settings = self.db.get_settings()?;
         let info = self.media.probe(&source_path).await?;
         let chunks = plan_chunks_with_params(
             info.duration_sec,
@@ -521,18 +759,17 @@ impl CoreService {
             .all(|chunk| completed_map.contains_key(&chunk.index));
 
         if !all_done {
-            let proxy_path = self.proxy_path_for_id(recording.id);
-            if !proxy_path.exists() {
-                self.emit_and_store_progress(
-                    recording.id,
-                    RecordingStatus::Analyzing,
-                    5.0,
-                    "Analiz için 360p kopya oluşturuluyor",
-                )?;
-                self.media
-                    .create_360p_proxy(&source_path, &proxy_path, info.has_audio)
-                    .await?;
-            }
+            let analyzer = match settings.analysis_backend {
+                AnalysisBackend::Agy => &self.agy_analyzer,
+                AnalysisBackend::GeminiApi => &self.gemini_analyzer,
+            };
+            analyzer.preflight(&settings).await?;
+            let backend_label = match settings.analysis_backend {
+                AnalysisBackend::Agy => "Antigravity (agy)",
+                AnalysisBackend::GeminiApi => "Gemini API",
+            };
+            let rec_work_dir = self.work_dir_for_id(recording.id);
+            tokio::fs::create_dir_all(&rec_work_dir).await?;
 
             for (pos, chunk) in chunks.iter().enumerate() {
                 if completed_map.contains_key(&chunk.index) {
@@ -544,57 +781,99 @@ impl CoreService {
                     continue;
                 }
 
-                let pct = 10.0 + (85.0 * (pos as f64) / (total_chunks.max(1) as f64));
-                self.emit_and_store_progress(
-                    recording.id,
-                    RecordingStatus::Analyzing,
-                    pct,
-                    &format!(
-                        "Bölüm {}/{total_chunks} Gemini ile analiz ediliyor",
-                        pos + 1
-                    ),
-                )?;
+                let pct = 5.0 + (90.0 * (pos as f64) / (total_chunks.max(1) as f64));
+                let chunk_dir = self.agy_chunk_dir_for_id(recording.id, chunk.index);
+                let part_path = chunk_dir.join("part.mp4");
 
-                let upload_path = if total_chunks == 1 {
-                    proxy_path.clone()
-                } else {
-                    let c_path = self.chunk_path_for_id(recording.id, chunk.index);
-                    if !c_path.exists() {
-                        self.media
-                            .slice_chunk(
-                                &proxy_path,
-                                &c_path,
-                                chunk.start_sec,
-                                chunk.duration_sec(),
-                            )
-                            .await?;
+                if !part_path.exists() {
+                    self.emit_and_store_progress(
+                        recording.id,
+                        RecordingStatus::Analyzing,
+                        pct,
+                        &format!("Bölüm {}/{total_chunks} hazırlanıyor", pos + 1),
+                    )?;
+
+                    // Keep chunk_dir clean so it contains ONLY part.mp4.
+                    if chunk_dir.exists() {
+                        let _ = tokio::fs::remove_dir_all(&chunk_dir).await;
                     }
-                    c_path
-                };
+                    tokio::fs::create_dir_all(&chunk_dir).await?;
 
-                let display_name = format!("rec-{}-chunk-{}", recording.id, chunk.index);
-                let candidates = self
-                    .gemini
-                    .analyze_chunk(
-                        &api_key,
-                        &settings.gemini_model,
-                        &upload_path,
-                        &display_name,
-                        *chunk,
-                        info.duration_sec,
-                        settings.min_clip_sec,
-                        settings.max_clip_sec,
-                    )
-                    .await?;
+                    let tmp_part = rec_work_dir.join(format!("part_{:04}.tmp.mp4", chunk.index));
+                    self.media
+                        .encode_analysis_part(
+                            &source_path,
+                            &info,
+                            &tmp_part,
+                            &part_path,
+                            chunk.start_sec,
+                            chunk.duration_sec(),
+                        )
+                        .await?;
+                }
 
-                self.db.save_analysis_chunk(
-                    recording.id,
-                    chunk.index,
-                    chunk.start_sec,
-                    chunk.end_sec,
-                    &candidates,
-                )?;
-                completed_map.insert(chunk.index, candidates);
+                let part_info = self.media.probe(&part_path).await?;
+
+                loop {
+                    self.emit_and_store_progress(
+                        recording.id,
+                        RecordingStatus::Analyzing,
+                        pct,
+                        &format!(
+                            "Bölüm {}/{total_chunks} {backend_label} ile analiz ediliyor",
+                            pos + 1
+                        ),
+                    )?;
+
+                    let input = AnalysisChunkInput {
+                        recording_id: recording.id,
+                        part_file: &part_path,
+                        work_dir: &chunk_dir,
+                        schema_dir: &rec_work_dir,
+                        chunk: *chunk,
+                        part_duration_sec: part_info.duration_sec,
+                        video_duration_sec: info.duration_sec,
+                        settings: &settings,
+                    };
+
+                    match analyzer.analyze_chunk(input).await? {
+                        ChunkAnalysisOutcome::Candidates(candidates) => {
+                            self.db.save_analysis_chunk(
+                                recording.id,
+                                chunk.index,
+                                chunk.start_sec,
+                                chunk.end_sec,
+                                &candidates,
+                            )?;
+                            completed_map.insert(chunk.index, candidates);
+                            // Clean up completed chunk directory to free disk space.
+                            let _ = tokio::fs::remove_dir_all(&chunk_dir).await;
+                            break;
+                        }
+                        ChunkAnalysisOutcome::QuotaPaused { resume_at } => {
+                            let resume_unix = resume_at.timestamp()
+                                + i64::from(resume_at.timestamp_subsec_nanos() > 0);
+                            let msg = format_quota_pause_message(resume_at);
+                            warn!(
+                                recording_id = recording.id,
+                                chunk_index = chunk.index,
+                                resume_at = %resume_at.to_rfc3339(),
+                                "Antigravity kotası doldu, bekleniyor"
+                            );
+                            self.db
+                                .set_quota_pause(recording.id, resume_unix, pct, &msg)?;
+                            self.emit_progress(recording.id, RecordingStatus::Analyzing, pct, msg);
+
+                            let now = Utc::now();
+                            if resume_at > now {
+                                if let Ok(wait_dur) = (resume_at - now).to_std() {
+                                    tokio::time::sleep(wait_dur).await;
+                                }
+                            }
+                            self.db.clear_quota_pause(recording.id)?;
+                        }
+                    }
+                }
             }
         }
 
@@ -614,19 +893,42 @@ impl CoreService {
     }
 
     async fn step_cut(&self, recording: &Recording) -> Result<()> {
-        let source_path = self.video_path_for_id(recording.id);
-        if !source_path.exists() {
-            return Err(CoreError::NotFound(
-                "Kesilecek kaynak video dosyası bulunamadı.".to_string(),
-            ));
-        }
-
-        let info = self.media.probe(&source_path).await?;
         let settings = self.db.get_settings()?;
-        let clips = self.db.list_clips(Some(recording.id))?;
-        let total = clips.len();
+        let latest_rec = self
+            .db
+            .get_recording(recording.id)?
+            .unwrap_or_else(|| recording.clone());
 
-        for (idx, clip) in clips.iter().enumerate() {
+        let full_hd_source = if settings.full_hd_download {
+            let source_path = self.video_path_for_id(recording.id);
+            if !source_path.exists() {
+                return Err(CoreError::NotFound(
+                    "Kesilecek kaynak video dosyası bulunamadı.".to_string(),
+                ));
+            }
+            let info = self.media.probe(&source_path).await?;
+            Some((source_path, info))
+        } else {
+            None
+        };
+
+        let clip_ids: Vec<i64> = self
+            .db
+            .list_clips(Some(recording.id))?
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        let total = clip_ids.len();
+
+        for (idx, clip_id) in clip_ids.into_iter().enumerate() {
+            // Take recut_lock per clip and re-read from DB so concurrent edits/deletes are never overwritten.
+            let _recut_guard = self.recut_lock.lock().await;
+
+            let Some(clip) = self.db.get_clip(clip_id)? else {
+                info!(clip_id, "Klip kesim sırasında silinmiş, atlanıyor");
+                continue;
+            };
+
             let final_path = self.clip_path_for_id(clip.id);
             if clip.cut_done && final_path.exists() {
                 info!(clip_id = clip.id, "Klip zaten kesilmiş, atlanıyor");
@@ -646,27 +948,174 @@ impl CoreService {
             )?;
 
             let tmp_path = self.clip_tmp_path_for_id(clip.id);
-            self.media
-                .cut_clip(
-                    &source_path,
-                    &info,
-                    &tmp_path,
-                    &final_path,
+
+            if let Some((ref source_path, ref source_info)) = full_hd_source {
+                self.media
+                    .cut_clip(
+                        source_path,
+                        source_info,
+                        &tmp_path,
+                        &final_path,
+                        clip.start_sec,
+                        clip.end_sec,
+                        clip.layout,
+                        settings.camera_rect,
+                    )
+                    .await?;
+            } else {
+                let section_path = self.section_path_for_id(clip.id);
+                let (sec_info, sec_start) = match self
+                    .try_reuse_existing_section(&clip, &section_path, clip.start_sec, clip.end_sec)
+                    .await
+                {
+                    Some(reused) => reused,
+                    None => {
+                        let (sec_start, sec_end) = compute_padded_section_range(
+                            clip.start_sec,
+                            clip.end_sec,
+                            latest_rec.duration_sec,
+                        );
+                        let (tmp_section, sec_info) = self
+                            .fetch_and_verify_section(&latest_rec, clip.id, sec_start, sec_end)
+                            .await?;
+
+                        if let Some(parent) = section_path.parent() {
+                            tokio::fs::create_dir_all(parent).await?;
+                        }
+                        tokio::fs::rename(&tmp_section, &section_path).await?;
+                        self.db.update_clip_section(clip.id, sec_start, sec_end)?;
+                        (sec_info, sec_start)
+                    }
+                };
+
+                let (rel_start, rel_end) = compute_section_offsets(
                     clip.start_sec,
                     clip.end_sec,
-                    clip.layout,
-                    settings.camera_rect,
-                )
-                .await?;
+                    sec_start,
+                    sec_info.duration_sec,
+                );
+
+                self.media
+                    .cut_clip(
+                        &section_path,
+                        &sec_info,
+                        &tmp_path,
+                        &final_path,
+                        rel_start,
+                        rel_end,
+                        clip.layout,
+                        settings.camera_rect,
+                    )
+                    .await?;
+            }
 
             self.db.mark_clip_cut_done(clip.id)?;
         }
 
         self.cleanup_work_dir(recording.id).await;
-        let done_msg = format!("Tamamlandı ({total} klip)");
+        let remaining_count = self.db.list_clips(Some(recording.id))?.len();
+        let done_msg = format!("Tamamlandı ({remaining_count} klip)");
         self.db.mark_recording_done(recording.id, &done_msg)?;
         self.emit_progress(recording.id, RecordingStatus::Done, 100.0, done_msg);
         Ok(())
+    }
+
+    async fn try_reuse_existing_section(
+        &self,
+        clip: &Clip,
+        section_path: &Path,
+        target_start: f64,
+        target_end: f64,
+    ) -> Option<(MediaInfo, f64)> {
+        let (sec_start, sec_end) = (clip.section_start_sec?, clip.section_end_sec?);
+        if !section_path.exists() {
+            return None;
+        }
+        if target_start + 1e-3 < sec_start || target_end > sec_end + 1e-3 {
+            return None;
+        }
+        let info = self.media.probe(section_path).await.ok()?;
+        let needed_end_rel = target_end - sec_start;
+        if needed_end_rel > info.duration_sec + 0.5 {
+            return None;
+        }
+        Some((info, sec_start))
+    }
+
+    /// Fetches a 1080p section into `data/work/...` temp file and verifies its duration
+    /// is within 2 s of the requested range. On mismatch, refetches once then returns error.
+    async fn fetch_and_verify_section(
+        &self,
+        recording: &Recording,
+        clip_id: i64,
+        section_start: f64,
+        section_end: f64,
+    ) -> Result<(PathBuf, MediaInfo)> {
+        let expected_dur = (section_end - section_start).max(0.1);
+        let work_dir = self.work_dir_for_id(recording.id);
+        tokio::fs::create_dir_all(&work_dir).await?;
+
+        for attempt in 0..=1 {
+            let nonce = self.recut_nonce.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = work_dir.join(format!("section_{clip_id}_{nonce}.tmp.mp4"));
+
+            self.kick
+                .download_section(
+                    &recording.channel,
+                    &recording.kick_id,
+                    section_start,
+                    section_end,
+                    &tmp_path,
+                )
+                .await?;
+
+            if !tmp_path.exists() {
+                if attempt == 0 {
+                    warn!(clip_id, "Bölüm dosyası oluşmadı, tekrar indiriliyor");
+                    continue;
+                }
+                return Err(CoreError::Internal(
+                    "İndirilen 1080p klip bölümü bulunamadı.".to_string(),
+                ));
+            }
+
+            let info = match self.media.probe(&tmp_path).await {
+                Ok(info) => info,
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    if attempt == 0 {
+                        warn!(clip_id, error = %err, "Bölüm okunamadı, tekrar indiriliyor");
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let diff = (info.duration_sec - expected_dur).abs();
+            if diff <= SECTION_DURATION_TOLERANCE_SEC {
+                return Ok((tmp_path, info));
+            }
+
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            if attempt == 0 {
+                warn!(
+                    clip_id,
+                    expected_dur,
+                    actual_dur = info.duration_sec,
+                    "İndirilen bölüm süresi beklenenden farklı, bir kez daha indiriliyor"
+                );
+                continue;
+            }
+
+            return Err(CoreError::Internal(format!(
+                "İndirilen 1080p bölümün süresi uyuşmuyor (beklenen: {expected_dur:.1} sn, gelen: {:.1} sn).",
+                info.duration_sec
+            )));
+        }
+
+        Err(CoreError::Internal(
+            "1080p klip bölümü indirilemedi.".to_string(),
+        ))
     }
 
     async fn cleanup_work_dir(&self, recording_id: i64) {
@@ -724,13 +1173,9 @@ impl CoreService {
         self.data_dir.join("work").join(recording_id.to_string())
     }
 
-    fn proxy_path_for_id(&self, recording_id: i64) -> PathBuf {
-        self.work_dir_for_id(recording_id).join("proxy_360p.mp4")
-    }
-
-    fn chunk_path_for_id(&self, recording_id: i64, chunk_index: u32) -> PathBuf {
+    fn agy_chunk_dir_for_id(&self, recording_id: i64, chunk_index: u32) -> PathBuf {
         self.work_dir_for_id(recording_id)
-            .join(format!("chunk_{chunk_index:04}.mp4"))
+            .join(format!("agy_{chunk_index}"))
     }
 
     fn clip_path_for_id(&self, clip_id: i64) -> PathBuf {
@@ -741,5 +1186,80 @@ impl CoreService {
         self.data_dir
             .join("clips")
             .join(format!("{clip_id}.tmp.mp4"))
+    }
+
+    fn section_path_for_id(&self, clip_id: i64) -> PathBuf {
+        self.data_dir
+            .join("sections")
+            .join(format!("{clip_id}.mp4"))
+    }
+}
+
+fn compute_padded_section_range(
+    clip_start: f64,
+    clip_end: f64,
+    video_duration_sec: Option<f64>,
+) -> (f64, f64) {
+    let start = (clip_start - SECTION_PADDING_SEC).max(0.0);
+    let raw_end = clip_end + SECTION_PADDING_SEC;
+    let end = match video_duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
+        Some(dur) => raw_end.min(dur),
+        None => raw_end,
+    };
+    (start, end.max(start + 1.0))
+}
+
+fn compute_section_offsets(
+    clip_start: f64,
+    clip_end: f64,
+    section_start: f64,
+    section_duration: f64,
+) -> (f64, f64) {
+    let rel_start = (clip_start - section_start).max(0.0);
+    let max_end = section_duration.max(rel_start + 0.1);
+    let rel_end = (clip_end - section_start).clamp(rel_start + 0.1, max_end);
+    (rel_start, rel_end)
+}
+
+fn validate_clip_times_without_upper_bound(start_sec: f64, end_sec: f64) -> Result<()> {
+    if !start_sec.is_finite() || !end_sec.is_finite() {
+        return Err(CoreError::Validation(
+            "Klip zamanları geçerli sayılar olmalıdır.".to_string(),
+        ));
+    }
+    if start_sec < 0.0 {
+        return Err(CoreError::Validation(
+            "Başlangıç zamanı negatif olamaz.".to_string(),
+        ));
+    }
+    if start_sec >= end_sec {
+        return Err(CoreError::Validation(
+            "Başlangıç zamanı bitiş zamanından küçük olmalıdır.".to_string(),
+        ));
+    }
+    if (end_sec - start_sec) < 1.0 {
+        return Err(CoreError::Validation(
+            "Klip süresi en az 1 saniye olmalıdır.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CoreError::Io(e)),
+    }
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
     }
 }

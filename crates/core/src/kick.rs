@@ -14,6 +14,10 @@ use crate::settings::{validate_channel_slug, validate_uuid};
 
 pub type DownloadProgressFn = Box<dyn FnMut(f64) + Send>;
 
+pub const FORMAT_360P: &str = "b[height<=360]/bv*[height<=360]+ba/w";
+pub const FORMAT_1080P: &str = "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best";
+pub const FORMAT_SECTION_1080P: &str = "b[height<=1080]/bv*[height<=1080]+ba/b";
+
 #[async_trait]
 pub trait KickClient: Send + Sync {
     async fn list_recordings(&self, channel: &str) -> Result<Vec<ScannedEntry>>;
@@ -23,8 +27,65 @@ pub trait KickClient: Send + Sync {
         channel: &str,
         kick_id: &str,
         dest_tmp_path: &Path,
+        full_hd: bool,
         on_progress: DownloadProgressFn,
     ) -> Result<()>;
+
+    async fn download_section(
+        &self,
+        channel: &str,
+        kick_id: &str,
+        start_sec: f64,
+        end_sec: f64,
+        dest_tmp_path: &Path,
+    ) -> Result<()>;
+}
+
+pub fn build_download_args(url: &str, dest_tmp_path: &Path, full_hd: bool) -> Vec<OsString> {
+    let format = if full_hd { FORMAT_1080P } else { FORMAT_360P };
+    vec![
+        "--ignore-config".into(),
+        "--no-update".into(),
+        "--newline".into(),
+        "--continue".into(),
+        "-N".into(),
+        "8".into(),
+        "-f".into(),
+        format.into(),
+        "--merge-output-format".into(),
+        "mp4".into(),
+        "--remux-video".into(),
+        "mp4".into(),
+        "-o".into(),
+        dest_tmp_path.as_os_str().to_os_string(),
+        "--".into(),
+        url.into(),
+    ]
+}
+
+pub fn build_section_download_args(
+    url: &str,
+    start_sec: f64,
+    end_sec: f64,
+    dest_tmp_path: &Path,
+) -> Vec<OsString> {
+    let section_spec = format!("*{start_sec:.3}-{end_sec:.3}");
+    vec![
+        "--ignore-config".into(),
+        "--no-update".into(),
+        "--download-sections".into(),
+        section_spec.into(),
+        "-f".into(),
+        FORMAT_SECTION_1080P.into(),
+        "--merge-output-format".into(),
+        "mp4".into(),
+        "--remux-video".into(),
+        "mp4".into(),
+        "-o".into(),
+        dest_tmp_path.as_os_str().to_os_string(),
+        "--".into(),
+        url.into(),
+    ]
 }
 
 pub fn build_channel_videos_url(channel: &str) -> Result<String> {
@@ -73,6 +134,7 @@ impl KickClient for YtDlpKickClient {
         channel: &str,
         kick_id: &str,
         dest_tmp_path: &Path,
+        full_hd: bool,
         mut on_progress: DownloadProgressFn,
     ) -> Result<()> {
         let url = build_recording_url(channel, kick_id)?;
@@ -80,22 +142,7 @@ impl KickClient for YtDlpKickClient {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        let args: Vec<OsString> = vec![
-            "--ignore-config".into(),
-            "--no-update".into(),
-            "--newline".into(),
-            "--continue".into(),
-            "-f".into(),
-            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best".into(),
-            "--merge-output-format".into(),
-            "mp4".into(),
-            "--remux-video".into(),
-            "mp4".into(),
-            "-o".into(),
-            dest_tmp_path.as_os_str().to_os_string(),
-            "--".into(),
-            url.into(),
-        ];
+        let args = build_download_args(&url, dest_tmp_path, full_hd);
 
         let out = run_command_streaming(
             &self.yt_dlp_path,
@@ -110,6 +157,29 @@ impl KickClient for YtDlpKickClient {
         .await?;
 
         if !out.success {
+            return Err(classify_download_error(out.status_code, &out.stderr_tail));
+        }
+
+        Ok(())
+    }
+
+    async fn download_section(
+        &self,
+        channel: &str,
+        kick_id: &str,
+        start_sec: f64,
+        end_sec: f64,
+        dest_tmp_path: &Path,
+    ) -> Result<()> {
+        let url = build_recording_url(channel, kick_id)?;
+        if let Some(parent) = dest_tmp_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let args = build_section_download_args(&url, start_sec, end_sec, dest_tmp_path);
+        let out = run_command_capture(&self.yt_dlp_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+        if !out.success {
+            let _ = tokio::fs::remove_file(dest_tmp_path).await;
             return Err(classify_download_error(out.status_code, &out.stderr_tail));
         }
 
@@ -215,6 +285,18 @@ pub fn classify_download_error(status_code: Option<i32>, stderr: &str) -> CoreEr
         return CoreError::SubscriberOnly;
     }
 
+    if lower.contains("http error 404")
+        || lower.contains("http error 410")
+        || lower.contains("404: not found")
+        || lower.contains("not found")
+        || lower.contains("video unavailable")
+        || lower.contains("no longer available")
+        || lower.contains("has been removed")
+        || lower.contains("has been deleted")
+    {
+        return CoreError::RecordingUnavailable;
+    }
+
     if lower.contains("no space left on device")
         || lower.contains("not enough space on the disk")
         || lower.contains("disk full")
@@ -316,9 +398,61 @@ mod tests {
     }
 
     #[test]
-    fn classifies_subscriber_only_error() {
+    fn classifies_subscriber_only_and_unavailable_errors() {
         let err = classify_download_error(Some(1), "ERROR: Video is for subscribers only");
         assert!(matches!(err, CoreError::SubscriberOnly));
+
+        let unavail = classify_download_error(
+            Some(1),
+            "ERROR: [kick:vod] Unable to download webpage: HTTP Error 404: Not Found",
+        );
+        assert!(matches!(unavail, CoreError::RecordingUnavailable));
+        assert!(unavail.to_string().contains("Kick"));
+    }
+
+    #[test]
+    fn builds_download_and_section_args_per_spec() {
+        let dl_360 = build_download_args(
+            "https://kick.com/larkcia/videos/id",
+            Path::new("a.mp4"),
+            false,
+        );
+        let dl_360_str: Vec<String> = dl_360
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(dl_360_str.windows(2).any(|w| w == ["-N", "8"]));
+        assert!(dl_360_str.windows(2).any(|w| w == ["-f", FORMAT_360P]));
+
+        let dl_1080 = build_download_args(
+            "https://kick.com/larkcia/videos/id",
+            Path::new("a.mp4"),
+            true,
+        );
+        let dl_1080_str: Vec<String> = dl_1080
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(dl_1080_str.windows(2).any(|w| w == ["-N", "8"]));
+        assert!(dl_1080_str.windows(2).any(|w| w == ["-f", FORMAT_1080P]));
+
+        let sec = build_section_download_args(
+            "https://kick.com/larkcia/videos/id",
+            10.0,
+            45.5,
+            Path::new("s.mp4"),
+        );
+        let sec_str: Vec<String> = sec
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(sec_str
+            .windows(2)
+            .any(|w| w == ["--download-sections", "*10.000-45.500"]));
+        assert!(sec_str
+            .windows(2)
+            .any(|w| w == ["-f", FORMAT_SECTION_1080P]));
+        assert!(!sec_str.iter().any(|s| s.contains("force-keyframes")));
     }
 
     #[test]
