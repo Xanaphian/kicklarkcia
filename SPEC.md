@@ -21,6 +21,9 @@ tek yayın işlenir.
    Yayın sürerken de kayıt listede görünebilir: `is_live` olanı atla, bitince al.
    İlk açılışta eski kayıtlar listelenir ama kendiliğinden işlenmez; elle "Klip çıkar"
    denebilir. Ağ hatası "yayın bitti" sayılmaz.
+   Yayın kopunca birkaç dakikalık ayrı kayıtlar oluşuyor: 5 dakikadan kısa kaydı
+   kendiliğinden işleme. Son kayıtlar 1,5-7 saat ve "Just Chatting" kategorisinde;
+   seçimde sohbet, tepki ve komik anlar öne alınır.
 2. **İndirme.** En fazla 1080p, `.part` ile devam edebilir. Önce boş disk kontrolü.
    Abonelere özel kayıtta açık hata mesajı ver. Kaynak video kendiliğinden silinmez.
 3. **Analiz.** 360p kopya üret, 45 dakikalık, 1 dakika örtüşen parçalara böl. Her
