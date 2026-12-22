@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>kicklarkcia</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-header">
+      <div class="brand-row">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <h1 class="brand-title">kicklarkcia</h1>
+        </div>
+        <div id="live-indicator" class="live-indicator" aria-live="polite">Bağlanıyor...</div>
+      </div>
+      <nav class="tab-nav" role="tablist" aria-label="Ana sekmeler">
+        <a id="tab-klipler" class="tab-link" href="#/klipler" role="tab" aria-controls="panel-klipler" aria-selected="true">Klipler</a>
+        <a id="tab-yayinlar" class="tab-link" href="#/yayinlar" role="tab" aria-controls="panel-yayinlar" aria-selected="false">Yayınlar</a>
+        <a id="tab-ayarlar" class="tab-link" href="#/ayarlar" role="tab" aria-controls="panel-ayarlar" aria-selected="false">Ayarlar</a>
+      </nav>
+    </header>
+
+    <section id="startup-banner" class="banner banner-warning" role="alert" hidden>
+      <h2 class="banner-title">Başlangıç uyarıları</h2>
+      <ul id="startup-warning-list" class="warning-list"></ul>
+    </section>
+
+    <main class="main-content">
+      <!-- KLİPLER -->
+      <section id="panel-klipler" class="tab-panel" role="tabpanel" aria-labelledby="tab-klipler">
+        <div class="section-bar">
+          <div class="section-heading">
+            <h2>Klipler</h2>
+            <p id="clips-summary" class="muted-text"></p>
+          </div>
+          <div class="section-controls">
+            <label class="field-inline" for="clips-recording-filter">
+              <span class="field-label-inline">Yayın filtresi</span>
+              <select id="clips-recording-filter" class="select-input">
+                <option value="all">Tüm yayınlar</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div id="clips-loading" class="state-box" hidden>Klipler yükleniyor...</div>
+        <div id="clips-error" class="state-box state-error" role="alert" hidden></div>
+        <div id="clips-empty" class="state-box" hidden>
+          Henüz gösterilecek klip yok. Yayınlar sekmesinden bir kaydı seçip klip çıkarabilirsiniz.
+        </div>
+        <div id="clips-groups" class="clips-groups"></div>
+      </section>
+
+      <!-- YAYINLAR -->
+      <section id="panel-yayinlar" class="tab-panel" role="tabpanel" aria-labelledby="tab-yayinlar" hidden>
+        <div class="section-bar">
+          <div class="section-heading">
+            <h2>Yayınlar</h2>
+            <p id="recordings-summary" class="muted-text"></p>
+          </div>
+          <div class="section-controls">
+            <button id="btn-scan-now" type="button" class="btn btn-primary">Şimdi kontrol et</button>
+          </div>
+        </div>
+
+        <div id="scan-feedback" class="feedback-bar" aria-live="polite" hidden></div>
+        <div id="recordings-loading" class="state-box" hidden>Yayınlar yükleniyor...</div>
+        <div id="recordings-error" class="state-box state-error" role="alert" hidden></div>
+        <div id="recordings-empty" class="state-box" hidden>
+          Henüz kayıt bulunamadı. Kanalı kontrol etmek için "Şimdi kontrol et" düğmesini kullanın.
+        </div>
+        <div id="recordings-list" class="recordings-list"></div>
+      </section>
+
+      <!-- AYARLAR -->
+      <section id="panel-ayarlar" class="tab-panel" role="tabpanel" aria-labelledby="tab-ayarlar" hidden>
+        <div class="section-bar">
+          <div class="section-heading">
+            <h2>Ayarlar</h2>
+            <p class="muted-text">Kanal, analiz modeli, klip süresi ve bölünmüş düzen kamera alanı.</p>
+          </div>
+        </div>
+
+        <div id="settings-loading" class="state-box" hidden>Ayarlar yükleniyor...</div>
+        <div id="settings-error" class="state-box state-error" role="alert" hidden></div>
+        <div id="settings-feedback" class="feedback-bar" aria-live="polite" hidden></div>
+
+        <form id="settings-form" class="settings-form" novalidate>
+          <fieldset class="settings-group">
+            <legend>Genel ve analiz</legend>
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="setting-channel">Kick kanal adı</label>
+                <input id="setting-channel" name="channel" type="text" class="text-input" autocomplete="off" required>
+                <span class="field-hint">kick.com/&lt;kanal&gt; adresindeki kanal adı</span>
+              </div>
+
+              <div class="form-field">
+                <label for="setting-poll">Kontrol sıklığı (saniye)</label>
+                <input id="setting-poll" name="poll_interval_sec" type="number" min="30" max="86400" step="1" class="text-input" required>
+                <span class="field-hint">30 ile 86400 saniye arası</span>
+              </div>
+
+              <div class="form-field">
+                <label for="setting-model">Gemini modeli</label>
+                <input id="setting-model" name="gemini_model" type="text" class="text-input" autocomplete="off" required>
+                <span class="field-hint">Örnek: gemini-3.8-flash</span>
+              </div>
+
+              <div class="form-field">
+                <label for="setting-layout">Varsayılan klip düzeni</label>
+                <select id="setting-layout" name="default_layout" class="select-input">
+                  <option value="blur">Bulanık arka plan (blur)</option>
+                  <option value="split">Bölünmüş: kamera + oyun (split)</option>
+                </select>
+                <span class="field-hint">Yeni klipler bu düzenle kesilir</span>
+              </div>
+
+              <div class="form-field">
+                <label for="setting-min-clip">En kısa klip süresi (saniye)</label>
+                <input id="setting-min-clip" name="min_clip_sec" type="number" min="5" max="300" step="1" class="text-input" required>
+                <span class="field-hint">5 ile 300 saniye arası</span>
+              </div>
+
+              <div class="form-field">
+                <label for="setting-max-clip">En uzun klip süresi (saniye)</label>
+                <input id="setting-max-clip" name="max_clip_sec" type="number" min="5" max="600" step="1" class="text-input" required>
+                <span class="field-hint">5 ile 600 saniye arası, en kısa süreden büyük</span>
+              </div>
+            </div>
+          </fieldset>
+
+          <fieldset class="settings-group">
+            <legend>Kamera dikdörtgeni (bölünmüş düzen, yüzde)</legend>
+            <div class="camera-layout">
+              <div class="form-grid">
+                <div class="form-field">
+                  <label for="setting-cam-x">Sol kenardan uzaklık (%)</label>
+                  <input id="setting-cam-x" name="cam_x" type="number" min="0" max="98" step="0.5" class="text-input" required>
+                </div>
+
+                <div class="form-field">
+                  <label for="setting-cam-y">Üst kenardan uzaklık (%)</label>
+                  <input id="setting-cam-y" name="cam_y" type="number" min="0" max="98" step="0.5" class="text-input" required>
+                </div>
+
+                <div class="form-field">
+                  <label for="setting-cam-w">Genişlik (%)</label>
+                  <input id="setting-cam-w" name="cam_w" type="number" min="2" max="100" step="0.5" class="text-input" required>
+                </div>
+
+                <div class="form-field">
+                  <label for="setting-cam-h">Yükseklik (%)</label>
+                  <input id="setting-cam-h" name="cam_h" type="number" min="2" max="100" step="0.5" class="text-input" required>
+                </div>
+              </div>
+
+              <div class="camera-preview-wrap">
+                <span class="field-hint">16:9 yayın önizlemesi</span>
+                <canvas id="camera-preview-canvas" width="320" height="180" class="camera-canvas" aria-label="Kamera alanı önizlemesi"></canvas>
+              </div>
+            </div>
+          </fieldset>
+
+          <div class="settings-actions">
+            <button id="btn-save-settings" type="submit" class="btn btn-primary">Ayarları kaydet</button>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="delete-dialog" class="confirm-dialog" aria-labelledby="delete-dialog-title">
+    <div class="dialog-content">
+      <h2 id="delete-dialog-title">Klibi sil</h2>
+      <p id="delete-dialog-body" class="dialog-body"></p>
+      <div id="delete-dialog-error" class="state-box state-error" role="alert" hidden></div>
+      <div class="dialog-actions">
+        <button id="btn-delete-cancel" type="button" class="btn btn-secondary">İptal</button>
+        <button id="btn-delete-confirm" type="button" class="btn btn-danger">Evet, sil</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

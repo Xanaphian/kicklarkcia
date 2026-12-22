@@ -1,0 +1,1122 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+use crate::error::{CoreError, Result};
+use crate::models::{
+    Clip, ClipCandidate, ClipLayout, PipelineStep, Recording, RecordingStatus, ScanResult,
+};
+use crate::settings::{CameraRect, Settings};
+
+const AUTO_ENQUEUE_MIN_DURATION_SEC: f64 = 300.0;
+
+#[derive(Debug, Clone)]
+pub struct ScannedEntry {
+    pub kick_id: String,
+    pub title: String,
+    pub duration_sec: Option<f64>,
+    pub published_at: Option<i64>,
+    pub availability: String,
+    pub is_live: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredAnalysisChunk {
+    pub chunk_index: u32,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub candidates: Vec<ClipCandidate>,
+}
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            ",
+        )?;
+
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| CoreError::Internal("Veritabanı kilidi bozuldu.".to_string()))
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                channel TEXT NOT NULL,
+                poll_interval_sec INTEGER NOT NULL,
+                gemini_model TEXT NOT NULL,
+                min_clip_sec INTEGER NOT NULL,
+                max_clip_sec INTEGER NOT NULL,
+                default_layout TEXT NOT NULL,
+                cam_x REAL NOT NULL,
+                cam_y REAL NOT NULL,
+                cam_w REAL NOT NULL,
+                cam_h REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS channel_state (
+                channel TEXT PRIMARY KEY,
+                initial_scan_done INTEGER NOT NULL DEFAULT 0,
+                last_scan_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS recordings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel TEXT NOT NULL,
+                kick_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                duration_sec REAL,
+                published_at INTEGER,
+                availability TEXT NOT NULL,
+                is_live INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                queued INTEGER NOT NULL DEFAULT 0,
+                queued_at INTEGER,
+                resume_step TEXT,
+                download_done INTEGER NOT NULL DEFAULT 0,
+                analysis_done INTEGER NOT NULL DEFAULT 0,
+                progress_percent REAL NOT NULL DEFAULT 0.0,
+                progress_message TEXT NOT NULL DEFAULT '',
+                error_message TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(channel, kick_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS analysis_chunks (
+                recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+                chunk_index INTEGER NOT NULL,
+                start_sec REAL NOT NULL,
+                end_sec REAL NOT NULL,
+                candidates_json TEXT NOT NULL,
+                completed_at INTEGER NOT NULL,
+                PRIMARY KEY (recording_id, chunk_index)
+            );
+
+            CREATE TABLE IF NOT EXISTS clips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+                start_sec REAL NOT NULL,
+                end_sec REAL NOT NULL,
+                title TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                score INTEGER NOT NULL,
+                layout TEXT NOT NULL,
+                cut_done INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            ",
+        )?;
+
+        let defaults = Settings::default();
+        conn.execute(
+            "
+            INSERT OR IGNORE INTO settings (
+                id, channel, poll_interval_sec, gemini_model,
+                min_clip_sec, max_clip_sec, default_layout,
+                cam_x, cam_y, cam_w, cam_h
+            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ",
+            params![
+                defaults.channel,
+                defaults.poll_interval_sec as i64,
+                defaults.gemini_model,
+                defaults.min_clip_sec as i64,
+                defaults.max_clip_sec as i64,
+                defaults.default_layout.as_str(),
+                defaults.camera_rect.x,
+                defaults.camera_rect.y,
+                defaults.camera_rect.w,
+                defaults.camera_rect.h,
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    pub fn get_settings(&self) -> Result<Settings> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "
+            SELECT channel, poll_interval_sec, gemini_model,
+                   min_clip_sec, max_clip_sec, default_layout,
+                   cam_x, cam_y, cam_w, cam_h
+            FROM settings
+            WHERE id = 1
+            ",
+            [],
+            |row| {
+                let layout_str: String = row.get(5)?;
+                let layout = ClipLayout::parse(&layout_str).unwrap_or(ClipLayout::Blur);
+                Ok(Settings {
+                    channel: row.get(0)?,
+                    poll_interval_sec: row.get::<_, i64>(1)? as u64,
+                    gemini_model: row.get(2)?,
+                    min_clip_sec: row.get::<_, i64>(3)? as u32,
+                    max_clip_sec: row.get::<_, i64>(4)? as u32,
+                    default_layout: layout,
+                    camera_rect: CameraRect {
+                        x: row.get(6)?,
+                        y: row.get(7)?,
+                        w: row.get(8)?,
+                        h: row.get(9)?,
+                    },
+                })
+            },
+        )
+        .map_err(CoreError::from)
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<()> {
+        settings.validate()?;
+        let conn = self.lock()?;
+        conn.execute(
+            "
+            UPDATE settings SET
+                channel = ?1,
+                poll_interval_sec = ?2,
+                gemini_model = ?3,
+                min_clip_sec = ?4,
+                max_clip_sec = ?5,
+                default_layout = ?6,
+                cam_x = ?7,
+                cam_y = ?8,
+                cam_w = ?9,
+                cam_h = ?10
+            WHERE id = 1
+            ",
+            params![
+                settings.channel,
+                settings.poll_interval_sec as i64,
+                settings.gemini_model,
+                settings.min_clip_sec as i64,
+                settings.max_clip_sec as i64,
+                settings.default_layout.as_str(),
+                settings.camera_rect.x,
+                settings.camera_rect.y,
+                settings.camera_rect.w,
+                settings.camera_rect.h,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_scan(&self, channel: &str, entries: &[ScannedEntry]) -> Result<ScanResult> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().timestamp();
+
+        let initial_scan_done: bool = tx
+            .query_row(
+                "SELECT initial_scan_done FROM channel_state WHERE channel = ?1",
+                params![channel],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .optional()?
+            .unwrap_or(false);
+
+        let is_first_scan = !initial_scan_done;
+        let mut discovered = 0usize;
+        let mut updated = 0usize;
+        let mut enqueued = 0usize;
+
+        for entry in entries {
+            let existing: Option<(i64, bool, String, bool)> = tx
+                .query_row(
+                    "
+                    SELECT id, is_live, status, queued
+                    FROM recordings
+                    WHERE channel = ?1 AND kick_id = ?2
+                    ",
+                    params![channel, entry.kick_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get::<_, i64>(1)? != 0,
+                            row.get(2)?,
+                            row.get::<_, i64>(3)? != 0,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            let eligible_for_auto =
+                is_auto_enqueue_eligible(entry.is_live, &entry.availability, entry.duration_sec);
+
+            match existing {
+                None => {
+                    discovered += 1;
+                    let should_enqueue = !is_first_scan && eligible_for_auto;
+                    let queued_at = if should_enqueue { Some(now) } else { None };
+                    let resume_step = if should_enqueue {
+                        Some(PipelineStep::Downloading.as_str())
+                    } else {
+                        None
+                    };
+                    if should_enqueue {
+                        enqueued += 1;
+                    }
+
+                    tx.execute(
+                        "
+                        INSERT INTO recordings (
+                            channel, kick_id, title, duration_sec, published_at,
+                            availability, is_live, status, queued, queued_at,
+                            resume_step, download_done, analysis_done,
+                            progress_percent, progress_message, error_message,
+                            created_at, updated_at
+                        ) VALUES (
+                            ?1, ?2, ?3, ?4, ?5,
+                            ?6, ?7, 'found', ?8, ?9,
+                            ?10, 0, 0,
+                            0.0, '', NULL,
+                            ?11, ?11
+                        )
+                        ",
+                        params![
+                            channel,
+                            entry.kick_id,
+                            entry.title,
+                            entry.duration_sec,
+                            entry.published_at,
+                            entry.availability,
+                            i64::from(entry.is_live),
+                            i64::from(should_enqueue),
+                            queued_at,
+                            resume_step,
+                            now,
+                        ],
+                    )?;
+                }
+                Some((id, prev_is_live, status_str, prev_queued)) => {
+                    updated += 1;
+                    let finished_from_live = prev_is_live && !entry.is_live;
+                    let should_enqueue = finished_from_live
+                        && status_str == RecordingStatus::Found.as_str()
+                        && !prev_queued
+                        && eligible_for_auto;
+
+                    if should_enqueue {
+                        enqueued += 1;
+                        tx.execute(
+                            "
+                            UPDATE recordings SET
+                                title = ?1,
+                                duration_sec = COALESCE(?2, duration_sec),
+                                published_at = COALESCE(?3, published_at),
+                                availability = ?4,
+                                is_live = ?5,
+                                queued = 1,
+                                queued_at = ?6,
+                                resume_step = COALESCE(resume_step, 'downloading'),
+                                updated_at = ?6
+                            WHERE id = ?7
+                            ",
+                            params![
+                                entry.title,
+                                entry.duration_sec,
+                                entry.published_at,
+                                entry.availability,
+                                i64::from(entry.is_live),
+                                now,
+                                id,
+                            ],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "
+                            UPDATE recordings SET
+                                title = ?1,
+                                duration_sec = COALESCE(?2, duration_sec),
+                                published_at = COALESCE(?3, published_at),
+                                availability = ?4,
+                                is_live = ?5,
+                                updated_at = ?6
+                            WHERE id = ?7
+                            ",
+                            params![
+                                entry.title,
+                                entry.duration_sec,
+                                entry.published_at,
+                                entry.availability,
+                                i64::from(entry.is_live),
+                                now,
+                                id,
+                            ],
+                        )?;
+                    }
+                }
+            }
+        }
+
+        tx.execute(
+            "
+            INSERT INTO channel_state (channel, initial_scan_done, last_scan_at)
+            VALUES (?1, 1, ?2)
+            ON CONFLICT(channel) DO UPDATE SET
+                initial_scan_done = 1,
+                last_scan_at = excluded.last_scan_at
+            ",
+            params![channel, now],
+        )?;
+
+        tx.commit()?;
+
+        Ok(ScanResult {
+            channel: channel.to_string(),
+            is_first_scan,
+            discovered,
+            updated,
+            enqueued,
+        })
+    }
+
+    pub fn list_recordings(&self) -> Result<Vec<Recording>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "
+            SELECT id, channel, kick_id, title, duration_sec, published_at,
+                   availability, is_live, status, queued, queued_at,
+                   resume_step, download_done, analysis_done,
+                   progress_percent, progress_message, error_message,
+                   created_at, updated_at
+            FROM recordings
+            ORDER BY COALESCE(published_at, created_at) DESC, id DESC
+            ",
+        )?;
+        let rows = stmt.query_map([], map_recording_row)?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
+    pub fn get_recording(&self, id: i64) -> Result<Option<Recording>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "
+            SELECT id, channel, kick_id, title, duration_sec, published_at,
+                   availability, is_live, status, queued, queued_at,
+                   resume_step, download_done, analysis_done,
+                   progress_percent, progress_message, error_message,
+                   created_at, updated_at
+            FROM recordings
+            WHERE id = ?1
+            ",
+            params![id],
+            map_recording_row,
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    pub fn enqueue_recording(&self, id: i64) -> Result<Recording> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let rec = tx
+            .query_row(
+                "
+                SELECT id, channel, kick_id, title, duration_sec, published_at,
+                       availability, is_live, status, queued, queued_at,
+                       resume_step, download_done, analysis_done,
+                       progress_percent, progress_message, error_message,
+                       created_at, updated_at
+                FROM recordings
+                WHERE id = ?1
+                ",
+                params![id],
+                map_recording_row,
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("Kayıt bulunamadı (id={id}).")))?;
+
+        if rec.is_live {
+            return Err(CoreError::InvalidState(
+                "Yayın hâlâ canlı, bittikten sonra kuyruğa alınabilir.".to_string(),
+            ));
+        }
+
+        match rec.status {
+            RecordingStatus::Found => {
+                if rec.queued {
+                    tx.commit()?;
+                    return Ok(rec);
+                }
+                let now = Utc::now().timestamp();
+                tx.execute(
+                    "
+                    UPDATE recordings SET
+                        queued = 1,
+                        queued_at = ?1,
+                        resume_step = COALESCE(resume_step, 'downloading'),
+                        error_message = NULL,
+                        updated_at = ?1
+                    WHERE id = ?2
+                    ",
+                    params![now, id],
+                )?;
+            }
+            RecordingStatus::Failed => {
+                return Err(CoreError::InvalidState(
+                    "Hatalı kayıt için 'Tekrar dene' kullanılmalıdır.".to_string(),
+                ));
+            }
+            RecordingStatus::Downloading
+            | RecordingStatus::Analyzing
+            | RecordingStatus::Cutting => {
+                return Err(CoreError::InvalidState(
+                    "Kayıt zaten işleniyor.".to_string(),
+                ));
+            }
+            RecordingStatus::Done => {
+                return Err(CoreError::InvalidState(
+                    "Bu kayıt zaten tamamlandı.".to_string(),
+                ));
+            }
+        }
+
+        let updated = tx.query_row(
+            "
+            SELECT id, channel, kick_id, title, duration_sec, published_at,
+                   availability, is_live, status, queued, queued_at,
+                   resume_step, download_done, analysis_done,
+                   progress_percent, progress_message, error_message,
+                   created_at, updated_at
+            FROM recordings
+            WHERE id = ?1
+            ",
+            params![id],
+            map_recording_row,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn retry_recording(&self, id: i64) -> Result<Recording> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let rec = tx
+            .query_row(
+                "
+                SELECT id, channel, kick_id, title, duration_sec, published_at,
+                       availability, is_live, status, queued, queued_at,
+                       resume_step, download_done, analysis_done,
+                       progress_percent, progress_message, error_message,
+                       created_at, updated_at
+                FROM recordings
+                WHERE id = ?1
+                ",
+                params![id],
+                map_recording_row,
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("Kayıt bulunamadı (id={id}).")))?;
+
+        if rec.status != RecordingStatus::Failed {
+            return Err(CoreError::InvalidState(
+                "Yalnızca hatalı (failed) kayıtlar tekrar denenebilir.".to_string(),
+            ));
+        }
+
+        let next_step = rec.resume_step.unwrap_or(if rec.analysis_done {
+            PipelineStep::Cutting
+        } else if rec.download_done {
+            PipelineStep::Analyzing
+        } else {
+            PipelineStep::Downloading
+        });
+
+        let now = Utc::now().timestamp();
+        tx.execute(
+            "
+            UPDATE recordings SET
+                status = 'found',
+                queued = 1,
+                queued_at = ?1,
+                resume_step = ?2,
+                error_message = NULL,
+                progress_message = 'Tekrar denemek için kuyruğa alındı',
+                updated_at = ?1
+            WHERE id = ?3
+            ",
+            params![now, next_step.as_str(), id],
+        )?;
+
+        let updated = tx.query_row(
+            "
+            SELECT id, channel, kick_id, title, duration_sec, published_at,
+                   availability, is_live, status, queued, queued_at,
+                   resume_step, download_done, analysis_done,
+                   progress_percent, progress_message, error_message,
+                   created_at, updated_at
+            FROM recordings
+            WHERE id = ?1
+            ",
+            params![id],
+            map_recording_row,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Picks either an already-active job (for resume after restart) or the oldest queued job.
+    pub fn claim_next_job(&self) -> Result<Option<(Recording, PipelineStep)>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        // 1. Resume any active job first (at most one exists).
+        let active: Option<Recording> = tx
+            .query_row(
+                "
+                SELECT id, channel, kick_id, title, duration_sec, published_at,
+                       availability, is_live, status, queued, queued_at,
+                       resume_step, download_done, analysis_done,
+                       progress_percent, progress_message, error_message,
+                       created_at, updated_at
+                FROM recordings
+                WHERE status IN ('downloading', 'analyzing', 'cutting')
+                ORDER BY id ASC
+                LIMIT 1
+                ",
+                [],
+                map_recording_row,
+            )
+            .optional()?;
+
+        if let Some(rec) = active {
+            let step = match rec.status {
+                RecordingStatus::Downloading => PipelineStep::Downloading,
+                RecordingStatus::Analyzing => PipelineStep::Analyzing,
+                RecordingStatus::Cutting => PipelineStep::Cutting,
+                _ => PipelineStep::Downloading,
+            };
+            tx.commit()?;
+            return Ok(Some((rec, step)));
+        }
+
+        // 2. Otherwise claim the oldest queued job.
+        let queued: Option<Recording> = tx
+            .query_row(
+                "
+                SELECT id, channel, kick_id, title, duration_sec, published_at,
+                       availability, is_live, status, queued, queued_at,
+                       resume_step, download_done, analysis_done,
+                       progress_percent, progress_message, error_message,
+                       created_at, updated_at
+                FROM recordings
+                WHERE status = 'found' AND queued = 1 AND is_live = 0
+                ORDER BY COALESCE(queued_at, created_at) ASC, id ASC
+                LIMIT 1
+                ",
+                [],
+                map_recording_row,
+            )
+            .optional()?;
+
+        let Some(rec) = queued else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        let step = rec.resume_step.unwrap_or(if rec.analysis_done {
+            PipelineStep::Cutting
+        } else if rec.download_done {
+            PipelineStep::Analyzing
+        } else {
+            PipelineStep::Downloading
+        });
+
+        let now = Utc::now().timestamp();
+        tx.execute(
+            "
+            UPDATE recordings SET
+                status = ?1,
+                queued = 0,
+                resume_step = ?2,
+                error_message = NULL,
+                updated_at = ?3
+            WHERE id = ?4
+            ",
+            params![step.into_status().as_str(), step.as_str(), now, rec.id],
+        )?;
+
+        let claimed = tx.query_row(
+            "
+            SELECT id, channel, kick_id, title, duration_sec, published_at,
+                   availability, is_live, status, queued, queued_at,
+                   resume_step, download_done, analysis_done,
+                   progress_percent, progress_message, error_message,
+                   created_at, updated_at
+            FROM recordings
+            WHERE id = ?1
+            ",
+            params![rec.id],
+            map_recording_row,
+        )?;
+        tx.commit()?;
+        Ok(Some((claimed, step)))
+    }
+
+    pub fn update_progress(
+        &self,
+        recording_id: i64,
+        status: RecordingStatus,
+        percent: f64,
+        message: &str,
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        let clamped = percent.clamp(0.0, 100.0);
+        conn.execute(
+            "
+            UPDATE recordings SET
+                status = ?1,
+                progress_percent = ?2,
+                progress_message = ?3,
+                updated_at = ?4
+            WHERE id = ?5
+            ",
+            params![status.as_str(), clamped, message, now, recording_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_download_complete(&self, recording_id: i64, duration_sec: f64) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "
+            UPDATE recordings SET
+                duration_sec = ?1,
+                download_done = 1,
+                status = 'analyzing',
+                resume_step = 'analyzing',
+                progress_percent = 0.0,
+                progress_message = 'Analize hazırlanıyor',
+                error_message = NULL,
+                updated_at = ?2
+            WHERE id = ?3
+            ",
+            params![duration_sec, now, recording_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_analysis_chunk(
+        &self,
+        recording_id: i64,
+        chunk_index: u32,
+        start_sec: f64,
+        end_sec: f64,
+        candidates: &[ClipCandidate],
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        let json = serde_json::to_string(candidates)?;
+        conn.execute(
+            "
+            INSERT OR REPLACE INTO analysis_chunks (
+                recording_id, chunk_index, start_sec, end_sec, candidates_json, completed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ",
+            params![
+                recording_id,
+                i64::from(chunk_index),
+                start_sec,
+                end_sec,
+                json,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_analysis_chunks(&self, recording_id: i64) -> Result<Vec<StoredAnalysisChunk>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "
+            SELECT chunk_index, start_sec, end_sec, candidates_json
+            FROM analysis_chunks
+            WHERE recording_id = ?1
+            ORDER BY chunk_index ASC
+            ",
+        )?;
+        let rows = stmt.query_map(params![recording_id], |row| {
+            let chunk_index: i64 = row.get(0)?;
+            let start_sec: f64 = row.get(1)?;
+            let end_sec: f64 = row.get(2)?;
+            let json: String = row.get(3)?;
+            Ok((chunk_index as u32, start_sec, end_sec, json))
+        })?;
+
+        let mut chunks = Vec::new();
+        for row in rows {
+            let (chunk_index, start_sec, end_sec, json) = row?;
+            let candidates: Vec<ClipCandidate> = serde_json::from_str(&json)?;
+            chunks.push(StoredAnalysisChunk {
+                chunk_index,
+                start_sec,
+                end_sec,
+                candidates,
+            });
+        }
+        Ok(chunks)
+    }
+
+    /// Saves deduplicated clips and advances the recording to `cutting` (or `done` if 0 clips).
+    pub fn finish_analysis(
+        &self,
+        recording_id: i64,
+        candidates: &[ClipCandidate],
+        default_layout: ClipLayout,
+    ) -> Result<Vec<Clip>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().timestamp();
+
+        let existing_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM clips WHERE recording_id = ?1",
+            params![recording_id],
+            |row| row.get(0),
+        )?;
+
+        if existing_count == 0 {
+            for candidate in candidates {
+                tx.execute(
+                    "
+                    INSERT INTO clips (
+                        recording_id, start_sec, end_sec, title, reason, score,
+                        layout, cut_done, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8)
+                    ",
+                    params![
+                        recording_id,
+                        candidate.start_sec,
+                        candidate.end_sec,
+                        candidate.title,
+                        candidate.reason,
+                        candidate.score,
+                        default_layout.as_str(),
+                        now,
+                    ],
+                )?;
+            }
+        }
+
+        if candidates.is_empty() && existing_count == 0 {
+            tx.execute(
+                "
+                UPDATE recordings SET
+                    analysis_done = 1,
+                    status = 'done',
+                    resume_step = NULL,
+                    queued = 0,
+                    progress_percent = 100.0,
+                    progress_message = 'Tamamlandı (uygun klip bulunamadı)',
+                    error_message = NULL,
+                    updated_at = ?1
+                WHERE id = ?2
+                ",
+                params![now, recording_id],
+            )?;
+        } else {
+            tx.execute(
+                "
+                UPDATE recordings SET
+                    analysis_done = 1,
+                    status = 'cutting',
+                    resume_step = 'cutting',
+                    progress_percent = 0.0,
+                    progress_message = 'Klipler kesiliyor',
+                    error_message = NULL,
+                    updated_at = ?1
+                WHERE id = ?2
+                ",
+                params![now, recording_id],
+            )?;
+        }
+
+        let mut stmt = tx.prepare(
+            "
+            SELECT id, recording_id, start_sec, end_sec, title, reason, score,
+                   layout, cut_done, created_at, updated_at
+            FROM clips
+            WHERE recording_id = ?1
+            ORDER BY start_sec ASC, id ASC
+            ",
+        )?;
+        let rows = stmt.query_map(params![recording_id], map_clip_row)?;
+        let mut clips = Vec::new();
+        for row in rows {
+            clips.push(row?);
+        }
+        drop(stmt);
+
+        tx.commit()?;
+        Ok(clips)
+    }
+
+    pub fn mark_clip_cut_done(&self, clip_id: i64) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE clips SET cut_done = 1, updated_at = ?1 WHERE id = ?2",
+            params![now, clip_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_recording_done(&self, recording_id: i64, message: &str) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "
+            UPDATE recordings SET
+                status = 'done',
+                resume_step = NULL,
+                queued = 0,
+                progress_percent = 100.0,
+                progress_message = ?1,
+                error_message = NULL,
+                updated_at = ?2
+            WHERE id = ?3
+            ",
+            params![message, now, recording_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_recording_failed(
+        &self,
+        recording_id: i64,
+        failed_step: PipelineStep,
+        error_message: &str,
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "
+            UPDATE recordings SET
+                status = 'failed',
+                resume_step = ?1,
+                queued = 0,
+                error_message = ?2,
+                progress_message = 'Hata oluştu',
+                updated_at = ?3
+            WHERE id = ?4
+            ",
+            params![failed_step.as_str(), error_message, now, recording_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_clips(&self, recording_id: Option<i64>) -> Result<Vec<Clip>> {
+        let conn = self.lock()?;
+        let mut result = Vec::new();
+        match recording_id {
+            Some(rec_id) => {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT id, recording_id, start_sec, end_sec, title, reason, score,
+                           layout, cut_done, created_at, updated_at
+                    FROM clips
+                    WHERE recording_id = ?1
+                    ORDER BY start_sec ASC, id ASC
+                    ",
+                )?;
+                let rows = stmt.query_map(params![rec_id], map_clip_row)?;
+                for row in rows {
+                    result.push(row?);
+                }
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT id, recording_id, start_sec, end_sec, title, reason, score,
+                           layout, cut_done, created_at, updated_at
+                    FROM clips
+                    ORDER BY created_at DESC, id DESC
+                    ",
+                )?;
+                let rows = stmt.query_map([], map_clip_row)?;
+                for row in rows {
+                    result.push(row?);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn get_clip(&self, clip_id: i64) -> Result<Option<Clip>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "
+            SELECT id, recording_id, start_sec, end_sec, title, reason, score,
+                   layout, cut_done, created_at, updated_at
+            FROM clips
+            WHERE id = ?1
+            ",
+            params![clip_id],
+            map_clip_row,
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    pub fn update_clip_after_recut(
+        &self,
+        clip_id: i64,
+        start_sec: f64,
+        end_sec: f64,
+        layout: ClipLayout,
+        title: Option<&str>,
+    ) -> Result<Clip> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        match title {
+            Some(new_title) => {
+                conn.execute(
+                    "
+                    UPDATE clips SET
+                        start_sec = ?1,
+                        end_sec = ?2,
+                        layout = ?3,
+                        title = ?4,
+                        cut_done = 1,
+                        updated_at = ?5
+                    WHERE id = ?6
+                    ",
+                    params![start_sec, end_sec, layout.as_str(), new_title, now, clip_id],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "
+                    UPDATE clips SET
+                        start_sec = ?1,
+                        end_sec = ?2,
+                        layout = ?3,
+                        cut_done = 1,
+                        updated_at = ?4
+                    WHERE id = ?5
+                    ",
+                    params![start_sec, end_sec, layout.as_str(), now, clip_id],
+                )?;
+            }
+        }
+
+        conn.query_row(
+            "
+            SELECT id, recording_id, start_sec, end_sec, title, reason, score,
+                   layout, cut_done, created_at, updated_at
+            FROM clips
+            WHERE id = ?1
+            ",
+            params![clip_id],
+            map_clip_row,
+        )
+        .map_err(CoreError::from)
+    }
+
+    pub fn delete_clip(&self, clip_id: i64) -> Result<bool> {
+        let conn = self.lock()?;
+        let affected = conn.execute("DELETE FROM clips WHERE id = ?1", params![clip_id])?;
+        Ok(affected > 0)
+    }
+}
+
+fn is_auto_enqueue_eligible(is_live: bool, availability: &str, duration_sec: Option<f64>) -> bool {
+    if is_live {
+        return false;
+    }
+    if availability != "public" {
+        return false;
+    }
+    duration_sec.is_some_and(|d| d >= AUTO_ENQUEUE_MIN_DURATION_SEC)
+}
+
+fn map_recording_row(row: &Row<'_>) -> rusqlite::Result<Recording> {
+    let status_str: String = row.get(8)?;
+    let status = RecordingStatus::parse(&status_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let resume_step_opt: Option<String> = row.get(11)?;
+    let resume_step = match resume_step_opt {
+        Some(s) => Some(PipelineStep::parse(&s).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
+        })?),
+        None => None,
+    };
+
+    Ok(Recording {
+        id: row.get(0)?,
+        channel: row.get(1)?,
+        kick_id: row.get(2)?,
+        title: row.get(3)?,
+        duration_sec: row.get(4)?,
+        published_at: row.get(5)?,
+        availability: row.get(6)?,
+        is_live: row.get::<_, i64>(7)? != 0,
+        status,
+        queued: row.get::<_, i64>(9)? != 0,
+        queued_at: row.get(10)?,
+        resume_step,
+        download_done: row.get::<_, i64>(12)? != 0,
+        analysis_done: row.get::<_, i64>(13)? != 0,
+        progress_percent: row.get(14)?,
+        progress_message: row.get(15)?,
+        error_message: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
+    })
+}
+
+fn map_clip_row(row: &Row<'_>) -> rusqlite::Result<Clip> {
+    let layout_str: String = row.get(7)?;
+    let layout = ClipLayout::parse(&layout_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+
+    Ok(Clip {
+        id: row.get(0)?,
+        recording_id: row.get(1)?,
+        start_sec: row.get(2)?,
+        end_sec: row.get(3)?,
+        title: row.get(4)?,
+        reason: row.get(5)?,
+        score: row.get(6)?,
+        layout,
+        cut_done: row.get::<_, i64>(8)? != 0,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
