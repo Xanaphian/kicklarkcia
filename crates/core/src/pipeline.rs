@@ -632,6 +632,9 @@ impl CoreService {
                         info.duration_sec,
                     )
                     .await;
+            } else {
+                // It does not hold the whole new range, so nothing may be cut out of it.
+                let _ = remove_file_if_exists(&section_path).await;
             }
             return Ok(updated);
         }

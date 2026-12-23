@@ -1865,6 +1865,10 @@ input[type="checkbox"] {
   max-width: 680px;
 }
 
+.remote-access + .remote-access {
+  margin-top: 32px;
+}
+
 .remote-actions {
   display: flex;
   flex-wrap: wrap;

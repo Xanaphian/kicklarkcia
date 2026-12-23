@@ -28,6 +28,8 @@ const DISK_RESERVE_BYTES: u64 = 200 * MB;
 /// Measured: 92 MB for 20 minutes of 360p, 0.5 MB/s for 1080p; both with room to spare.
 const PIECE_BYTES_PER_SEC: f64 = 110_000.0;
 const SECTION_BYTES_PER_SEC: f64 = 750_000.0;
+const PIECE_ATTEMPTS: u32 = 4;
+const PIECE_RETRY_WAIT: Duration = Duration::from_secs(30);
 const MAX_ON_DEMAND_JOBS: usize = 2;
 const JOB_WAIT: Duration = Duration::from_secs(45);
 const CLIP_KEEP: Duration = Duration::from_secs(15 * 60);
@@ -181,7 +183,9 @@ impl CoreService {
 
         let piece = self.piece_path(recording.id, chunk.index);
         let mut last_err = None;
-        for attempt in 0..2 {
+        for attempt in 0..PIECE_ATTEMPTS {
+            // Nobody may be there to press "try again", so a short outage is waited out.
+            tokio::time::sleep(PIECE_RETRY_WAIT * attempt).await;
             let _ = remove_file_if_exists(&piece).await;
             let result = async {
                 self.kick

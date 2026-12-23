@@ -308,6 +308,27 @@ async fn a_clip_is_made_when_asked_for_and_follows_edits() {
     s.core.ensure_clip_file(clip.id).await.unwrap();
     let info = media.probe(&file).await.unwrap();
     assert!((info.duration_sec - 3.0).abs() < 0.2, "{info:?}");
+
+    // A range outside the stored section must come from Kick, not from that section.
+    s.core
+        .prepare_clip_source(clip.id, None, None)
+        .await
+        .unwrap();
+    let section = s.data().join(format!("cache/sections/{}.mp4", clip.id));
+    let from = s.core.get_clip(clip.id).unwrap().unwrap().section_start_sec;
+    assert!(section.exists() && from.unwrap() > 2.0, "{from:?}");
+    let edit = ClipEdit {
+        start_sec: 1.0,
+        end_sec: 6.5,
+        layout: ClipLayout::Wide,
+        focus_x: 0.5,
+        title: None,
+    };
+    s.core.edit_and_recut_clip(clip.id, edit).await.unwrap();
+    assert!(!section.exists());
+    s.core.ensure_clip_file(clip.id).await.unwrap();
+    let info = media.probe(&file).await.unwrap();
+    assert!((info.duration_sec - 5.5).abs() < 0.2, "{info:?}");
     assert_eq!(s.files("work"), vec![s.recording_id.to_string()]);
     assert_eq!(
         s.files(&format!("work/{}", s.recording_id)),
