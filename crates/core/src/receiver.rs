@@ -200,6 +200,9 @@ struct Entry {
     failures: u32,
     #[serde(default)]
     retry_at: i64,
+    /// Only for finding out later what went wrong.
+    #[serde(default)]
+    last_error: Option<String>,
 }
 
 type State = HashMap<i64, Entry>;
@@ -334,12 +337,14 @@ impl Receiver {
                     report.gone += 1;
                     entry.done_revision = Some(clip.revision);
                     entry.gone = true;
+                    entry.last_error = Some(err.to_string());
                     println!("[{finished}/{total}] İndirilemez: {} — {err}", clip.title);
                 }
                 Err(err) => {
                     report.failed += 1;
                     let wait = (RETRY_FIRST_SEC << entry.failures.min(10)).min(RETRY_MAX_SEC);
                     entry.failures = entry.failures.saturating_add(1);
+                    entry.last_error = Some(err.to_string());
                     entry.retry_at = Utc::now().timestamp() + wait;
                     println!(
                         "[{finished}/{total}] Olmadı, {} dakika sonra yine denenecek: {} — {err}",
@@ -429,7 +434,11 @@ impl Receiver {
 
         let mut state = self.state.lock().await;
         // The older version goes only if nobody has worked on it since it was saved.
-        let old = state.get(&item.id).map(|e| e.files.clone());
+        let mut old = state
+            .get(&item.id)
+            .map(|e| e.files.clone())
+            .unwrap_or_default();
+        old.retain(SavedFile::is_untouched);
         let mut files = Vec::new();
         for (from, padded) in ready {
             let name = build_clip_download_filename(
@@ -439,17 +448,22 @@ impl Receiver {
                 &item.title,
                 padded,
             );
-            let to = free_path(&dir, &name);
+            // The new version takes the name of the old one, unless the title changed.
+            let same_name = old
+                .iter()
+                .position(|f| f.path.parent() == Some(&dir) && is_numbered_name(&f.path, &name));
+            let to = match same_name {
+                Some(i) => old.remove(i).path,
+                None => free_path(&dir, &name),
+            };
             tokio::fs::rename(&from, &to).await?;
             files
                 .push(SavedFile::of(&to).ok_or_else(|| {
                     CoreError::Internal("Kaydedilen klip okunamadı.".to_string())
                 })?);
         }
-        for file in old.unwrap_or_default() {
-            if file.is_untouched() {
-                let _ = std::fs::remove_file(&file.path);
-            }
+        for file in old {
+            let _ = std::fs::remove_file(&file.path);
         }
         let shown = files[0].path.display().to_string();
         state.insert(
@@ -502,6 +516,20 @@ fn free_path(dir: &Path, name: &str) -> PathBuf {
         n += 1;
     }
     path
+}
+
+/// Whether `path` is `name` or one of the names `free_path` makes from it.
+fn is_numbered_name(path: &Path, name: &str) -> bool {
+    let stem = name.strip_suffix(".mp4").unwrap_or(name);
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix(stem))
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix('-')
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 fn write_atomically<T: Serialize>(path: &Path, value: &T) -> Result<()> {

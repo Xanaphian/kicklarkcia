@@ -19,6 +19,7 @@ export function createSettingsView(ctx) {
   let loadError = null;
   let saving = false;
   let destroyed = false;
+  let lowDisk = false;
 
   const refs = {};
   const remoteSection = el("section", "settings-group remote-access");
@@ -37,6 +38,8 @@ export function createSettingsView(ctx) {
       return;
     }
     if (destroyed || !info.low_disk) return;
+    lowDisk = true;
+    if (refs.fullHdWrap) refs.fullHdWrap.hidden = true;
     receiverSection.hidden = false;
     receiverSection.replaceChildren(
       el("h2", "settings-group-title", "Kliplerin bilgisayarına inmesi")
@@ -292,7 +295,8 @@ export function createSettingsView(ctx) {
 
     const fullHdWrap = el("div", "form-field is-full");
     // A low-disk server never downloads a whole stream.
-    fullHdWrap.hidden = Boolean(ctx.state.status && ctx.state.status.low_disk);
+    fullHdWrap.hidden = lowDisk;
+    refs.fullHdWrap = fullHdWrap;
     const fullHdLabel = el("label", "checkbox-row");
     const fullHdCb = document.createElement("input");
     fullHdCb.type = "checkbox";

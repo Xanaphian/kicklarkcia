@@ -288,7 +288,7 @@ async fn clips_arrive_once_and_trims_arrive_too() {
     }
     assert_eq!(receiver.sync_once().await.unwrap(), saved(2));
     let names = s.saved();
-    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names, [TWO, ONE]);
     let media = FfmpegMedia::new(&ToolPaths::default());
     for name in names {
         let info = media.probe(&s.path(&name)).await.unwrap();
