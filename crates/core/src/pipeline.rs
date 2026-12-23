@@ -139,12 +139,14 @@ impl CoreService {
     }
 
     pub fn with_analyzers(
-        config: CoreConfig,
+        mut config: CoreConfig,
         kick: Arc<dyn KickClient>,
         disk: Arc<dyn DiskSpaceChecker>,
         agy_analyzer: Arc<dyn Analyzer>,
         gemini_analyzer: Arc<dyn Analyzer>,
     ) -> Result<Self> {
+        // agy runs in its own folder, so a relative path would point somewhere else there.
+        config.data_dir = std::path::absolute(&config.data_dir)?;
         std::fs::create_dir_all(&config.data_dir)?;
         std::fs::create_dir_all(config.data_dir.join("videos"))?;
         std::fs::create_dir_all(config.data_dir.join("work"))?;
