@@ -88,6 +88,26 @@ Site, `xanaphian.com/larkcia` gibi bir adresten şifreyle açılabilir. Yerel si
 - Şifrenin argon2id özeti ve yanlış deneme sayıları `uzak-giris.json` dosyasında durur. Oturumlar bellektedir: 7 gün sürer, site yeniden başlayınca ya da şifre değişince biter.
 - Aynı adresten 5, toplamda 20 yanlış denemeden sonra giriş durur; bekleme her yanlışta ikiye katlanır (en çok 24 ve 6 saat) ve yeniden başlatınca sıfırlanmaz. Yeni şifre yazmak beklemeyi kaldırır.
 
+## Diski küçük bir sunucuda çalıştırma (isteğe bağlı)
+
+Yayınları sunucu izler ve site orada açık kalır, klipler ise kendi bilgisayarına iner. Bu mod varsayılan olarak kapalıdır.
+
+**Sunucuda** şu ortam değişkenleriyle açılır:
+
+- `KICKLARKCIA_AZ_DISK=1`: Yayın bütün olarak indirilmez. 20 dakikalık 360p parçalar tek tek indirilir, izletilir ve hemen silinir. 1080p video saklanmaz; veritabanı ve küçük resimler kalır. `agy`nin kendi klasöründe her izlemeden kalan kopya (yaklaşık 10 MB) da `agy conversations clean` ile silinir.
+- `KICKLARKCIA_GECICI_MB`: Geçici dosyaların toplam sınırı (varsayılan `1024`, en az `500`). Diskte ayrıca 200 MB her zaman boş bırakılır; yer yetmezse parça hiç indirilmez.
+
+Sitede bir klip açıldığında ya da "Klibi indir" denildiğinde video o anda hazırlanır, bir süre sonra silinir. Aynı anda en fazla iki klip hazırlanır.
+
+Ekranı olmayan sunucuda internet şifresi `kicklarkcia sifre` ile belirlenir.
+
+**Kendi bilgisayarında** aynı program alıcı olarak çalışır:
+
+1. Sitede **Ayarlar → Kliplerin bilgisayarına inmesi → Anahtar oluştur** de.
+2. Bilgisayarında `kicklarkcia al` komutunu çalıştır; ilk açılışta site adresini, anahtarı ve klasörü sorar.
+
+Alıcı dakikada bir yeni klip olup olmadığına bakar ve 1080p bölümleri doğrudan Kick'ten indirir; video sunucudan geçmez. Bilgisayar kapalıyken çıkan klipler açılınca iner. Sitede kırpılan klibin yeni hali de iner. Üzerinde değişiklik yaptığın bir dosyanın üstüne yazılmaz, yenisi yanına kaydedilir. Kick yayını silmişse bunu söyler ve o klibi bir daha denemez. Anahtar yalnızca klip listesini açar ve Ayarlar'dan iptal edilebilir.
+
 ## Güvenlik notları
 
 - Sunucu yalnızca `127.0.0.1` arayüzüne bağlanır; dış ağdan ancak yukarıdaki şifreli port bir tünelle açılırsa erişilir.

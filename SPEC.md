@@ -59,6 +59,12 @@ tek yayın işlenir.
    - Kayıt Kick'ten kalkmışsa açık hata verilir. Eski klipler açılmaya devam eder.
    - İsteğe bağlı düzenler: `larkcia` (siyah zeminli dikey, Rubik başlık), `blur`, `split`.
 
+## Az disk modu ve alıcı
+
+- `pipeline/low_disk.rs`: `CoreConfig::low_disk` doluysa `step_download` atlanır; her analiz parçası kendi 360p aralığıyla indirilir ve silinir, `step_cut` yerine klipler yalnızca listelenir. İstek üzerine yapılan videolar `cache/` altındadır; toplam sınırı `make_room` tutar.
+- `receiver.rs` (core): `kicklarkcia al`. Listeyi `GET /api/receiver/clips` ile alır, indirilenleri `alici-durum.json` dosyasında tutar. `Clip::revision` videoyu değiştiren her düzenlemede artar.
+- `receiver.rs` (web): anahtarın yalnızca özeti `alici-anahtar.json` dosyasında saklanır; anahtar bu tek adres dışında hiçbir şeyi açmaz.
+
 ## Site
 
 Türkçe, koyu tema, telefonda da düzgün.

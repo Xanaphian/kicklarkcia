@@ -8,14 +8,29 @@ permissions:
 
 jobs:
   test:
-    # An old release on purpose: the program then also runs on servers with an older system.
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # An old system on purpose: a program built there also runs on newer servers. Its own
+          # ffmpeg (4.4) reports a wrong length for downloads that start late, so it gets a new one.
+          - os: ubuntu-22.04
+            ffmpeg: static
+          - os: ubuntu-24.04
+            ffmpeg: system
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - if: matrix.ffmpeg == 'system'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - if: matrix.ffmpeg == 'static'
+        run: |
+          curl -fsSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz |
+            sudo tar -xJ -C /usr/local/bin --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
+      - run: ffmpeg -version | head -1 && ls -lL "$(which ffmpeg)" "$(which ffprobe)"
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -29,4 +44,7 @@ jobs:
             sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g;s/^/::error::/'
       - run: cargo build --release
       - name: Size of the program
-        run: strip target/release/kicklarkcia && ls -l target/release/kicklarkcia
+        run: |
+          strip target/release/kicklarkcia
+          size() { echo "$(($(stat -Lc %s "$1") / 1000000)) MB"; }
+          echo "::notice::kicklarkcia $(size target/release/kicklarkcia), $(ffmpeg -version | head -1 | cut -d' ' -f1-3) $(size "$(which ffmpeg)"), ffprobe $(size "$(which ffprobe)")"
