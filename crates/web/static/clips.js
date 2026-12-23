@@ -269,6 +269,7 @@ export function createClipsView(ctx) {
     dlLink.setAttribute("download", "");
     dlLink.setAttribute("aria-label", "Klibi indir");
     dlLink.title = "Klibi indir";
+    dlLink.addEventListener("click", (e) => ctx.downloadClip(e, clip));
     dlLink.appendChild(createIcon("download"));
     body.appendChild(dlLink);
 

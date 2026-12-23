@@ -1,4 +1,4 @@
-import { getClips, getRecordings, getStatus } from "./api.js";
+import { getClips, getRecordings, getStatus, prepareClipFile } from "./api.js";
 import { createClipsView } from "./clips.js";
 import { createEditorView } from "./editor.js";
 import { el, formatStepName, formatStreamDate } from "./format.js";
@@ -59,6 +59,27 @@ const ctx = {
     setTimeout(() => {
       item.remove();
     }, isError ? 5200 : 3200);
+  },
+  /** Click handler for "Klibi indir" links; does nothing special unless the server is low on disk. */
+  async downloadClip(e, clip) {
+    if (!state.status || !state.status.low_disk) return;
+    e.preventDefault();
+    const link = e.currentTarget;
+    const href = link.getAttribute("href");
+    if (!href || link.dataset.busy) return;
+    link.dataset.busy = "1";
+    ctx.toast("Klip hazırlanıyor, birazdan inecek.");
+    try {
+      await prepareClipFile(clip.id);
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = "";
+      a.click();
+    } catch (err) {
+      ctx.toast(err.message || "Klip hazırlanamadı.", true);
+    } finally {
+      delete link.dataset.busy;
+    }
   },
   refreshAll,
   refreshRecordings,
@@ -326,7 +347,9 @@ function connectEvents() {
       if (payload && payload.clip) {
         const idx = state.clips.findIndex((c) => c.id === payload.clip.id);
         if (idx >= 0) {
-          state.clips[idx] = { ...state.clips[idx], ...payload.clip, file_exists: true };
+          state.clips[idx] = { ...state.clips[idx], ...payload.clip };
+          // On a low-disk server a saved edit has no file until somebody downloads it.
+          state.clips[idx].file_exists = !(state.status && state.status.low_disk);
         }
         if (activeView && activeView.onRecutDone) {
           activeView.onRecutDone(payload.clip);

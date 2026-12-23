@@ -161,6 +161,9 @@ pub struct Clip {
     pub section_end_sec: Option<f64>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Counts edits that change the video; 0 for a clip as it was found.
+    #[serde(default)]
+    pub revision: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,4 +1,13 @@
-import { getRemote, getSettings, setRemotePassword, signOut, updateSettings } from "./api.js";
+import {
+  createReceiverToken,
+  deleteReceiverToken,
+  getReceiver,
+  getRemote,
+  getSettings,
+  setRemotePassword,
+  signOut,
+  updateSettings,
+} from "./api.js";
 import { el, makeButton, setButtonBusy } from "./format.js";
 import { createIcon } from "./icons.js";
 
@@ -14,7 +23,88 @@ export function createSettingsView(ctx) {
   const refs = {};
   const remoteSection = el("section", "settings-group remote-access");
   remoteSection.hidden = true;
+  const receiverSection = el("section", "settings-group remote-access");
+  receiverSection.hidden = true;
   loadRemote();
+  loadReceiver();
+
+  /** Shown only on a low-disk server; `newToken` is visible once, right after it was made. */
+  async function loadReceiver(newToken = null) {
+    let info;
+    try {
+      info = await getReceiver();
+    } catch {
+      return;
+    }
+    if (destroyed || !info.low_disk) return;
+    receiverSection.hidden = false;
+    receiverSection.replaceChildren(
+      el("h2", "settings-group-title", "Kliplerin bilgisayarına inmesi")
+    );
+
+    let text = "Kapalı. Açmak için anahtar oluştur ve bilgisayarındaki programa yapıştır.";
+    if (info.has_token) {
+      text = info.last_seen
+        ? `Açık. Bilgisayarın en son ${new Date(info.last_seen * 1000).toLocaleString("tr-TR")} bağlandı.`
+        : "Anahtar var, bilgisayarın henüz bağlanmadı.";
+    }
+    receiverSection.appendChild(el("p", "field-hint", text));
+
+    if (newToken) {
+      const field = el("div", "form-field");
+      const label = el("label", "field-label", "Yeni anahtar");
+      label.htmlFor = "receiver-token";
+      const input = el("input", "input");
+      input.id = "receiver-token";
+      input.readOnly = true;
+      input.value = newToken;
+      input.addEventListener("focus", () => input.select());
+      field.append(
+        label,
+        input,
+        el("p", "field-hint", "Şimdi kopyala, bir daha gösterilmez. Kimseyle paylaşma.")
+      );
+      receiverSection.appendChild(field);
+    }
+
+    const row = el("div", "remote-actions");
+    const create = makeButton({
+      variant: "secondary",
+      label: info.has_token ? "Yeni anahtar oluştur" : "Anahtar oluştur",
+      onClick: async () => {
+        if (
+          info.has_token &&
+          !window.confirm("Eski anahtar çalışmaz olur, bilgisayarındaki programa yenisini yazman gerekir. Devam edilsin mi?")
+        ) {
+          return;
+        }
+        try {
+          loadReceiver((await createReceiverToken()).token);
+        } catch (err) {
+          ctx.toast(err.message || "Anahtar oluşturulamadı.", true);
+        }
+      },
+    });
+    row.appendChild(create);
+    if (info.has_token) {
+      row.appendChild(
+        makeButton({
+          variant: "quiet",
+          label: "Anahtarı iptal et",
+          onClick: async () => {
+            if (!window.confirm("Klipler artık bilgisayarına inmez. Anahtar iptal edilsin mi?")) return;
+            try {
+              await deleteReceiverToken();
+              loadReceiver();
+            } catch (err) {
+              ctx.toast(err.message || "Anahtar iptal edilemedi.", true);
+            }
+          },
+        })
+      );
+    }
+    receiverSection.appendChild(row);
+  }
 
   /** Kept outside render(), so a half-typed password survives saving other settings. */
   async function loadRemote() {
@@ -201,6 +291,8 @@ export function createSettingsView(ctx) {
     );
 
     const fullHdWrap = el("div", "form-field is-full");
+    // A low-disk server never downloads a whole stream.
+    fullHdWrap.hidden = Boolean(ctx.state.status && ctx.state.status.low_disk);
     const fullHdLabel = el("label", "checkbox-row");
     const fullHdCb = document.createElement("input");
     fullHdCb.type = "checkbox";
@@ -405,6 +497,7 @@ export function createSettingsView(ctx) {
     g4.appendChild(grid4);
     form.appendChild(g4);
     container.appendChild(form);
+    container.appendChild(receiverSection);
     container.appendChild(remoteSection);
 
     // Sticky save bar — shown ONLY when something changed

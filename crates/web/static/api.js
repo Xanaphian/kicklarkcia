@@ -119,6 +119,23 @@ export function clipSourceDownloadUrl(clip) {
   return `api/clips/${clip.id}/source/download`;
 }
 
+/** In low-disk mode the file is made first, so waiting and errors show on the page. */
+export function prepareClipFile(id) {
+  return requestJson(`api/clips/${id}/prepare`, { method: "POST" });
+}
+
+export function getReceiver() {
+  return requestJson("api/receiver");
+}
+
+export function createReceiverToken() {
+  return requestJson("api/receiver/token", { method: "POST" });
+}
+
+export function deleteReceiverToken() {
+  return requestJson("api/receiver/token", { method: "DELETE" });
+}
+
 export function getRemote() {
   return requestJson("api/remote");
 }

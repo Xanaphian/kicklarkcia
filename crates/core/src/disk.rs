@@ -140,13 +140,32 @@ fn query_available_bytes(path: &Path) -> Result<u64> {
 }
 
 #[cfg(not(windows))]
-fn query_available_bytes(_path: &Path) -> Result<u64> {
-    Ok(u64::MAX)
+#[allow(clippy::unnecessary_cast)] // field types differ between systems
+fn query_available_bytes(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| CoreError::Internal("Geçersiz klasör yolu.".to_string()))?;
+    let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and `info` is written before it is read on success.
+    let info = unsafe {
+        if libc::statvfs(path.as_ptr(), info.as_mut_ptr()) != 0 {
+            return Err(CoreError::Io(std::io::Error::last_os_error()));
+        }
+        info.assume_init()
+    };
+    Ok((info.f_bavail as u64).saturating_mul(info.f_frsize as u64))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_real_free_space_is_read() {
+        let free = OsDiskSpaceChecker.available_bytes(Path::new(".")).unwrap();
+        assert!(free > 0 && free < u64::MAX / 2, "{free}");
+    }
 
     #[test]
     fn estimate_grows_with_duration_and_margin_and_differs_by_mode() {

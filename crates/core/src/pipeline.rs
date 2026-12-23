@@ -31,6 +31,10 @@ use crate::models::{
 use crate::process::ToolPaths;
 use crate::settings::{validate_clip_times, validate_focus_x, AnalysisBackend, Settings};
 
+pub(crate) mod low_disk;
+
+use low_disk::{LowDisk, LowDiskConfig};
+
 pub const DEFAULT_SECTION_MARGIN_SEC: f64 = 30.0;
 pub const MAX_PARALLEL_SECTION_DOWNLOADS: usize = 3;
 const SECTION_DURATION_TOLERANCE_SEC: f64 = 2.0;
@@ -57,6 +61,8 @@ pub struct CoreConfig {
     pub agy_usage_timeout: Duration,
     pub agy_unknown_quota_wait: Duration,
     pub agy_max_retries: usize,
+    /// Set on a server with little space; see [`low_disk`]. Off by default.
+    pub low_disk: Option<LowDiskConfig>,
 }
 
 impl CoreConfig {
@@ -75,6 +81,7 @@ impl CoreConfig {
             agy_usage_timeout: DEFAULT_AGY_USAGE_TIMEOUT,
             agy_unknown_quota_wait: DEFAULT_QUOTA_UNKNOWN_WAIT,
             agy_max_retries: DEFAULT_AGY_MAX_RETRIES,
+            low_disk: None,
         }
     }
 }
@@ -96,6 +103,7 @@ pub struct CoreService {
     progress_tx: broadcast::Sender<ProgressEvent>,
     latest_progress: Arc<RwLock<Option<ProgressEvent>>>,
     recut_nonce: Arc<AtomicU64>,
+    low_disk: Option<LowDisk>,
 }
 
 impl CoreService {
@@ -126,6 +134,7 @@ impl CoreService {
             outer_timeout: config.agy_outer_timeout,
             usage_timeout: config.agy_usage_timeout,
             unknown_quota_wait: config.agy_unknown_quota_wait,
+            delete_runs: config.low_disk.is_some(),
             max_validation_retries: config.agy_max_retries,
         };
         let agy_analyzer: Arc<dyn Analyzer> = Arc::new(AgyAnalyzer::new(agy_config, agy_runner));
@@ -181,6 +190,7 @@ impl CoreService {
             progress_tx,
             latest_progress: Arc::new(RwLock::new(None)),
             recut_nonce: Arc::new(AtomicU64::new(1)),
+            low_disk: config.low_disk.map(LowDisk::new),
         })
     }
 
@@ -251,7 +261,11 @@ impl CoreService {
             .db
             .get_clip(clip_id)?
             .ok_or_else(|| CoreError::NotFound(format!("Klip bulunamadı (id={clip_id}).")))?;
-        Ok(self.section_path_for_id(clip.id))
+        let path = self.section_path_for_id(clip.id);
+        if self.is_low_disk() {
+            low_disk::touch(&path);
+        }
+        Ok(path)
     }
 
     /// Returns the filesystem path of a clip thumbnail (`data/thumbs/<clip_id>.jpg`).
@@ -432,6 +446,7 @@ impl CoreService {
             );
         }
 
+        let _slot = self.on_demand_slot(sec_end - sec_start).await?;
         let settings = self.db.get_settings()?;
         let source_video_path = self.video_path_for_id(recording.id);
         let (tmp_section_path, sec_info, sec_start) =
@@ -582,12 +597,43 @@ impl CoreService {
             && layout_unchanged
             && focus_unchanged
             && !title_affects_video
-            && final_path.exists()
+            && (self.is_low_disk() || final_path.exists())
         {
             if let Some(cb) = on_progress.as_mut() {
                 cb(100.0, "Başlık kaydedildi".to_string());
             }
             return self.db.update_clip_title_only(clip.id, effective_title);
+        }
+
+        if self.is_low_disk() {
+            // Only the numbers change here; files are made when somebody asks for them.
+            let updated = self.db.update_clip_after_recut(
+                clip.id,
+                edit.start_sec,
+                edit.end_sec,
+                edit.layout,
+                edit.focus_x,
+                clean_title.as_deref(),
+                None,
+            )?;
+            let _ = remove_file_if_exists(&final_path).await;
+            let section_path = self.section_path_for_id(clip.id);
+            if let Some((info, start)) = self
+                .try_reuse_existing_section(&clip, &section_path, edit.start_sec, edit.end_sec)
+                .await
+            {
+                let _ = self
+                    .generate_thumb_from_section(
+                        clip.id,
+                        edit.start_sec,
+                        edit.end_sec,
+                        start,
+                        &section_path,
+                        info.duration_sec,
+                    )
+                    .await;
+            }
+            return Ok(updated);
         }
 
         let nonce = self.recut_nonce.fetch_add(1, Ordering::Relaxed);
@@ -906,6 +952,9 @@ impl CoreService {
 
         if let Err(err) = run_res {
             let msg = err.to_string();
+            if self.is_low_disk() {
+                self.cleanup_work_dir(recording.id).await;
+            }
             error!(
                 recording_id = recording.id,
                 step = current_step.as_str(),
@@ -999,7 +1048,7 @@ impl CoreService {
             // If source video is missing at analyzing, fall back to downloading while
             // keeping stored analysis chunks and clips intact.
             let source_path = self.video_path_for_id(recording.id);
-            if !source_path.exists() {
+            if !self.is_low_disk() && !source_path.exists() {
                 warn!(
                     recording_id = recording.id,
                     "Analiz adımında kaynak video eksik, indirme adımına geri dönülüyor"
@@ -1031,6 +1080,9 @@ impl CoreService {
         }
 
         if *current_step == PipelineStep::Cutting {
+            if self.is_low_disk() {
+                return self.finish_without_cutting(recording).await;
+            }
             self.step_cut(recording).await?;
         }
 
@@ -1039,7 +1091,7 @@ impl CoreService {
 
     async fn step_download(&self, recording: &Recording) -> Result<()> {
         let final_path = self.video_path_for_id(recording.id);
-        let existing_info = if final_path.exists() {
+        let existing_info = if !self.is_low_disk() && final_path.exists() {
             self.media.probe(&final_path).await.ok()
         } else {
             None
@@ -1065,6 +1117,20 @@ impl CoreService {
         }
         if recording.availability == "private" {
             return Err(CoreError::PrivateRecording);
+        }
+
+        if self.is_low_disk() {
+            let duration = recording
+                .duration_sec
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .ok_or_else(|| {
+                    CoreError::InvalidState(
+                        "Kick bu yayının süresini henüz bildirmedi. Biraz sonra tekrar dene."
+                            .to_string(),
+                    )
+                })?;
+            self.db.mark_download_complete(recording.id, duration)?;
+            return Ok(());
         }
 
         let settings = self.db.get_settings()?;
@@ -1164,15 +1230,26 @@ impl CoreService {
         }
 
         let source_path = self.video_path_for_id(recording.id);
-        if !source_path.exists() {
+        // None in low-disk mode: there each piece is downloaded on its own.
+        let source_info = if self.is_low_disk() {
+            None
+        } else if source_path.exists() {
+            Some(self.media.probe(&source_path).await?)
+        } else {
             return Err(CoreError::NotFound(
                 "Analiz edilecek kaynak video dosyası bulunamadı.".to_string(),
             ));
-        }
-
-        let info = self.media.probe(&source_path).await?;
+        };
+        let video_duration_sec = match &source_info {
+            Some(info) => info.duration_sec,
+            None => self
+                .db
+                .get_recording(recording.id)?
+                .and_then(|r| r.duration_sec)
+                .unwrap_or(0.0),
+        };
         let chunks = plan_chunks_with_params(
-            info.duration_sec,
+            video_duration_sec,
             self.chunk_duration_sec,
             self.chunk_overlap_sec,
         );
@@ -1215,7 +1292,10 @@ impl CoreService {
                 let chunk_dir = self.agy_chunk_dir_for_id(recording.id, chunk.index);
                 let part_path = chunk_dir.join("part.mp4");
 
-                if !part_path.exists() {
+                if !part_path.exists()
+                    || (source_info.is_none()
+                        && !self.piece_path(recording.id, chunk.index).exists())
+                {
                     self.emit_and_store_progress(
                         recording.id,
                         RecordingStatus::Analyzing,
@@ -1229,17 +1309,23 @@ impl CoreService {
                     }
                     tokio::fs::create_dir_all(&chunk_dir).await?;
 
-                    let tmp_part = rec_work_dir.join(format!("part_{:04}.tmp.mp4", chunk.index));
-                    self.media
-                        .encode_analysis_part(
-                            &source_path,
-                            &info,
-                            &tmp_part,
-                            &part_path,
-                            chunk.start_sec,
-                            chunk.duration_sec(),
-                        )
-                        .await?;
+                    if let Some(info) = &source_info {
+                        let tmp_part =
+                            rec_work_dir.join(format!("part_{:04}.tmp.mp4", chunk.index));
+                        self.media
+                            .encode_analysis_part(
+                                &source_path,
+                                info,
+                                &tmp_part,
+                                &part_path,
+                                chunk.start_sec,
+                                chunk.duration_sec(),
+                            )
+                            .await?;
+                    } else {
+                        self.fetch_analysis_piece(recording, *chunk, &part_path)
+                            .await?;
+                    }
                 }
 
                 let part_info = self.media.probe(&part_path).await?;
@@ -1262,7 +1348,7 @@ impl CoreService {
                         schema_dir: &rec_work_dir,
                         chunk: *chunk,
                         part_duration_sec: part_info.duration_sec,
-                        video_duration_sec: info.duration_sec,
+                        video_duration_sec,
                         settings: &settings,
                     };
 
@@ -1275,6 +1361,9 @@ impl CoreService {
                                 chunk.end_sec,
                                 &candidates,
                             )?;
+                            if source_info.is_none() {
+                                self.finish_piece(recording, *chunk, &candidates).await;
+                            }
                             completed_map.insert(chunk.index, candidates);
                             // Clean up completed chunk directory to free disk space.
                             let _ = tokio::fs::remove_dir_all(&chunk_dir).await;
@@ -1899,6 +1988,15 @@ impl CoreService {
         let _ = self.progress_tx.send(evt);
     }
 
+    /// Where clip and section files are. Files of the normal mode are never in the cache.
+    fn media_dir(&self) -> PathBuf {
+        if self.is_low_disk() {
+            self.data_dir.join("cache")
+        } else {
+            self.data_dir.clone()
+        }
+    }
+
     fn video_path_for_id(&self, recording_id: i64) -> PathBuf {
         self.data_dir
             .join("videos")
@@ -1921,7 +2019,9 @@ impl CoreService {
     }
 
     fn clip_path_for_id(&self, clip_id: i64) -> PathBuf {
-        self.data_dir.join("clips").join(format!("{clip_id}.mp4"))
+        self.media_dir()
+            .join("clips")
+            .join(format!("{clip_id}.mp4"))
     }
 
     fn clip_tmp_path_for_id(&self, clip_id: i64) -> PathBuf {
@@ -1931,7 +2031,7 @@ impl CoreService {
     }
 
     fn section_path_for_id(&self, clip_id: i64) -> PathBuf {
-        self.data_dir
+        self.media_dir()
             .join("sections")
             .join(format!("{clip_id}.mp4"))
     }
@@ -2058,7 +2158,7 @@ async fn slice_section(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_and_verify_section_inner(
+pub(crate) async fn fetch_and_verify_section_inner(
     kick: &dyn KickClient,
     media: &FfmpegMedia,
     work_dir: &Path,
@@ -2158,7 +2258,7 @@ async fn fetch_and_verify_section_inner(
 
 /// An automatic 16:9 clip may begin on a keyframe up to [`KEYFRAME_ROOM_SEC`] before its start;
 /// the margin is counted from there so that the full margin is still there after the cut.
-fn automatic_section_anchor(clip: &Clip) -> f64 {
+pub(crate) fn automatic_section_anchor(clip: &Clip) -> f64 {
     if clip.layout == ClipLayout::Wide {
         (clip.start_sec - KEYFRAME_ROOM_SEC).max(0.0)
     } else {
@@ -2248,7 +2348,7 @@ async fn remove_file_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     if *shutdown.borrow() {
         return;
     }

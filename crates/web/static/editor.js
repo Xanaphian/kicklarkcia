@@ -529,6 +529,7 @@ export function createEditorView(ctx, clipId) {
     dlClipLink.href = clipDownloadUrl(clip);
     dlClipLink.setAttribute("download", "");
     dlClipLink.append(createIcon("download"), el("span", "btn-label", "Klibi indir"));
+    dlClipLink.addEventListener("click", (e) => ctx.downloadClip(e, clip));
     refs.dlClipLink = dlClipLink;
 
     const dlSourceLink = el("a", "btn btn-secondary");

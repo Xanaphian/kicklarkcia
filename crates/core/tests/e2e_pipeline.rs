@@ -122,6 +122,18 @@ impl FakeKickClient {
 
 #[async_trait]
 impl KickClient for FakeKickClient {
+    async fn download_piece(
+        &self,
+        channel: &str,
+        kick_id: &str,
+        start_sec: f64,
+        end_sec: f64,
+        dest_tmp_path: &Path,
+    ) -> Result<()> {
+        self.download_section(channel, kick_id, start_sec, end_sec, dest_tmp_path)
+            .await
+    }
+
     async fn list_recordings(&self, _channel: &str) -> Result<Vec<ScannedEntry>> {
         let next = self.state.lock().unwrap().list_results.pop_front();
         next.unwrap_or_else(|| Ok(Vec::new()))

@@ -97,6 +97,7 @@ pub struct StatusResponse {
     pub active_progress: Option<ProgressEvent>,
     pub recuts: HashMap<i64, RecutState>,
     pub prepares: HashMap<i64, SourcePrepareState>,
+    pub low_disk: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -275,6 +276,7 @@ pub async fn get_status(State(state): State<AppState>) -> Response {
             active_progress,
             recuts,
             prepares,
+            low_disk: state.core.is_low_disk(),
         },
     )
 }
@@ -545,7 +547,7 @@ pub async fn recut_clip(
         .map(|s| s.full_hd_download)
         .unwrap_or(false);
 
-    if full_hd_download {
+    if full_hd_download && !state.core.is_low_disk() {
         match state.core.recording_file_path(clip.recording_id) {
             Ok(source_path) => {
                 if !source_path.exists() {
@@ -707,13 +709,24 @@ pub async fn download_clip_video(
         }
         Err(err) => return map_core_error(err),
     };
-    let path = match state.core.clip_file_path(id) {
+    let path = match state.core.ensure_clip_file(id).await {
         Ok(p) => p,
         Err(err) => return map_core_error(err),
     };
     let (channel, ts) = resolve_clip_download_meta(&state, &clip);
     let cd = build_clip_download_disposition(clip.id, &channel, ts, &clip.title, false);
     stream_mp4_file(&path, &method, &headers, Some(cd)).await
+}
+
+/// Makes the file for a download, so that the page can show progress and errors.
+pub async fn prepare_clip_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    match state.core.ensure_clip_file(id).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_core_error(err),
+    }
 }
 
 pub async fn get_clip_thumb(
@@ -781,7 +794,7 @@ pub async fn download_clip_source(
         }
         Err(err) => return map_core_error(err),
     };
-    let path = match state.core.section_file_path(id) {
+    let path = match state.core.ensure_section_file(id).await {
         Ok(p) => p,
         Err(err) => return map_core_error(err),
     };
@@ -1040,7 +1053,7 @@ async fn wait_for_shutdown(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>)
     }
 }
 
-fn json_no_store<T: Serialize>(status: StatusCode, payload: &T) -> Response {
+pub(crate) fn json_no_store<T: Serialize>(status: StatusCode, payload: &T) -> Response {
     match serde_json::to_string(payload) {
         Ok(body) => (
             status,
@@ -1065,7 +1078,7 @@ fn error_response(status: StatusCode, message: &str) -> Response {
     json_no_store(status, &json!({ "error": message }))
 }
 
-fn map_core_error(err: CoreError) -> Response {
+pub(crate) fn map_core_error(err: CoreError) -> Response {
     let status = match &err {
         CoreError::Validation(_) => StatusCode::BAD_REQUEST,
         CoreError::NotFound(_) => StatusCode::NOT_FOUND,

@@ -168,6 +168,7 @@ impl Database {
         ensure_column(&conn, "clips", "focus_x", "REAL NOT NULL DEFAULT 0.5")?;
         ensure_column(&conn, "clips", "section_start_sec", "REAL")?;
         ensure_column(&conn, "clips", "section_end_sec", "REAL")?;
+        ensure_column(&conn, "clips", "revision", "INTEGER NOT NULL DEFAULT 0")?;
 
         let defaults = Settings::default();
         conn.execute(
@@ -1032,7 +1033,7 @@ impl Database {
         let mut stmt = tx.prepare(
             "
             SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at, revision
             FROM clips
             WHERE recording_id = ?1
             ORDER BY start_sec ASC, id ASC
@@ -1091,7 +1092,7 @@ impl Database {
         conn.query_row(
             "
             SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at, revision
             FROM clips
             WHERE id = ?1
             ",
@@ -1131,7 +1132,7 @@ impl Database {
         conn.query_row(
             "
             SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at, revision
             FROM clips
             WHERE id = ?1
             ",
@@ -1195,7 +1196,7 @@ impl Database {
                 let mut stmt = conn.prepare(
                     "
                     SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                           layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+                           layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at, revision
                     FROM clips
                     WHERE recording_id = ?1
                     ORDER BY start_sec ASC, id ASC
@@ -1210,7 +1211,7 @@ impl Database {
                 let mut stmt = conn.prepare(
                     "
                     SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                           layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+                           layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at, revision
                     FROM clips
                     ORDER BY created_at DESC, id DESC
                     ",
@@ -1229,7 +1230,7 @@ impl Database {
         conn.query_row(
             "
             SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at, revision
             FROM clips
             WHERE id = ?1
             ",
@@ -1273,6 +1274,7 @@ impl Database {
                         focus_x = ?4,
                         title = ?5,
                         cut_done = 1,
+                        revision = revision + 1,
                         section_start_sec = COALESCE(?6, section_start_sec),
                         section_end_sec = COALESCE(?7, section_end_sec),
                         updated_at = ?8
@@ -1300,6 +1302,7 @@ impl Database {
                         layout = ?3,
                         focus_x = ?4,
                         cut_done = 1,
+                        revision = revision + 1,
                         section_start_sec = COALESCE(?5, section_start_sec),
                         section_end_sec = COALESCE(?6, section_end_sec),
                         updated_at = ?7
@@ -1322,7 +1325,7 @@ impl Database {
         conn.query_row(
             "
             SELECT id, recording_id, start_sec, end_sec, title, reason, score,
-                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at
+                   layout, focus_x, cut_done, section_start_sec, section_end_sec, created_at, updated_at, revision
             FROM clips
             WHERE id = ?1
             ",
@@ -1429,6 +1432,7 @@ fn map_clip_row(row: &Row<'_>) -> rusqlite::Result<Clip> {
         section_end_sec: row.get(11)?,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
+        revision: row.get(14)?,
     })
 }
 

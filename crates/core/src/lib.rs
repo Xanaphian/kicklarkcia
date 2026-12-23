@@ -3,12 +3,14 @@ pub mod analysis;
 pub mod db;
 pub mod disk;
 pub mod error;
+pub mod filename;
 pub mod gemini;
 pub mod kick;
 pub mod media;
 pub mod models;
 pub mod pipeline;
 pub mod process;
+pub mod receiver;
 pub mod settings;
 pub mod title;
 
@@ -46,6 +48,7 @@ pub use models::{
     Clip, ClipCandidate, ClipEdit, ClipLayout, PipelineStep, ProgressEvent, Recording,
     RecordingStatus, ScanResult, DEFAULT_FOCUS_X,
 };
+pub use pipeline::low_disk::{LowDiskConfig, DEFAULT_MAX_TEMP_MB};
 pub use pipeline::{
     compute_padded_section_range, CoreConfig, CoreService, RecutProgressFn,
     DEFAULT_SECTION_MARGIN_SEC, MAX_PARALLEL_SECTION_DOWNLOADS,

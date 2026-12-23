@@ -39,6 +39,16 @@ pub trait KickClient: Send + Sync {
         end_sec: f64,
         dest_tmp_path: &Path,
     ) -> Result<()>;
+
+    /// Downloads a part of the recording in 360p, for analysis.
+    async fn download_piece(
+        &self,
+        channel: &str,
+        kick_id: &str,
+        start_sec: f64,
+        end_sec: f64,
+        dest_tmp_path: &Path,
+    ) -> Result<()>;
 }
 
 pub fn build_download_args(url: &str, dest_tmp_path: &Path, full_hd: bool) -> Vec<OsString> {
@@ -68,6 +78,7 @@ pub fn build_section_download_args(
     start_sec: f64,
     end_sec: f64,
     dest_tmp_path: &Path,
+    format: &str,
 ) -> Vec<OsString> {
     let section_spec = format!("*{start_sec:.3}-{end_sec:.3}");
     vec![
@@ -76,7 +87,7 @@ pub fn build_section_download_args(
         "--download-sections".into(),
         section_spec.into(),
         "-f".into(),
-        FORMAT_SECTION_1080P.into(),
+        format.into(),
         "--merge-output-format".into(),
         "mp4".into(),
         "--remux-video".into(),
@@ -109,6 +120,29 @@ impl YtDlpKickClient {
         Self {
             yt_dlp_path: tools.yt_dlp.clone(),
         }
+    }
+
+    async fn download_range(
+        &self,
+        channel: &str,
+        kick_id: &str,
+        (start_sec, end_sec): (f64, f64),
+        dest_tmp_path: &Path,
+        format: &str,
+    ) -> Result<()> {
+        let url = build_recording_url(channel, kick_id)?;
+        if let Some(parent) = dest_tmp_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let args = build_section_download_args(&url, start_sec, end_sec, dest_tmp_path, format);
+        let out = run_command_capture(&self.yt_dlp_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
+        if !out.success {
+            let _ = tokio::fs::remove_file(dest_tmp_path).await;
+            return Err(classify_download_error(out.status_code, &out.stderr_tail));
+        }
+
+        Ok(())
     }
 }
 
@@ -171,19 +205,22 @@ impl KickClient for YtDlpKickClient {
         end_sec: f64,
         dest_tmp_path: &Path,
     ) -> Result<()> {
-        let url = build_recording_url(channel, kick_id)?;
-        if let Some(parent) = dest_tmp_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
+        let range = (start_sec, end_sec);
+        self.download_range(channel, kick_id, range, dest_tmp_path, FORMAT_SECTION_1080P)
+            .await
+    }
 
-        let args = build_section_download_args(&url, start_sec, end_sec, dest_tmp_path);
-        let out = run_command_capture(&self.yt_dlp_path, &args, DEFAULT_STDERR_TAIL_BYTES).await?;
-        if !out.success {
-            let _ = tokio::fs::remove_file(dest_tmp_path).await;
-            return Err(classify_download_error(out.status_code, &out.stderr_tail));
-        }
-
-        Ok(())
+    async fn download_piece(
+        &self,
+        channel: &str,
+        kick_id: &str,
+        start_sec: f64,
+        end_sec: f64,
+        dest_tmp_path: &Path,
+    ) -> Result<()> {
+        let range = (start_sec, end_sec);
+        self.download_range(channel, kick_id, range, dest_tmp_path, FORMAT_360P)
+            .await
     }
 }
 
@@ -458,6 +495,7 @@ mod tests {
             10.0,
             45.5,
             Path::new("s.mp4"),
+            FORMAT_SECTION_1080P,
         );
         let sec_str: Vec<String> = sec
             .iter()

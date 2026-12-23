@@ -1,5 +1,6 @@
 pub mod api;
 pub mod range;
+pub mod receiver;
 pub mod remote;
 pub mod security;
 pub mod static_files;
@@ -15,6 +16,7 @@ use kicklarkcia_core::{ApiKeySource, CoreService};
 use tokio::sync::{broadcast, watch};
 
 use crate::api::{RecutState, SourcePrepareState, ToolsStatus, WebEvent};
+use crate::receiver::ReceiverAccess;
 use crate::remote::RemoteAccess;
 use crate::security::security_middleware;
 
@@ -32,6 +34,7 @@ pub struct AppState {
     pub web_events_tx: broadcast::Sender<WebEvent>,
     pub shutdown_tx: watch::Sender<bool>,
     pub remote: Arc<RemoteAccess>,
+    pub receiver: Arc<ReceiverAccess>,
 }
 
 impl AppState {
@@ -54,6 +57,7 @@ impl AppState {
     ) -> Self {
         let (web_events_tx, _) = broadcast::channel(64);
         let remote = Arc::new(RemoteAccess::load(core.data_dir()));
+        let receiver = Arc::new(ReceiverAccess::load(core.data_dir()));
         Self {
             core,
             port,
@@ -64,6 +68,7 @@ impl AppState {
             web_events_tx,
             shutdown_tx,
             remote,
+            receiver,
         }
     }
 }
@@ -96,6 +101,13 @@ pub(crate) fn app_routes() -> Router<AppState> {
         .route("/static/settings.js", get(static_files::settings_js))
         .route("/static/favicon.svg", get(static_files::favicon_svg))
         .route("/static/rubik.ttf", get(static_files::rubik_ttf))
+        // The receiver on the person's own computer
+        .route("/api/receiver", get(receiver::status))
+        .route(
+            "/api/receiver/token",
+            post(receiver::create_token).delete(receiver::delete_token),
+        )
+        .route("/api/receiver/clips", get(receiver::list_clips))
         // JSON API
         .route("/api/status", get(api::get_status))
         .route("/api/events", get(api::events_sse))
@@ -109,6 +121,7 @@ pub(crate) fn app_routes() -> Router<AppState> {
             get(api::get_clip).delete(api::delete_clip),
         )
         .route("/api/clips/{id}/recut", post(api::recut_clip))
+        .route("/api/clips/{id}/prepare", post(api::prepare_clip_file))
         .route(
             "/api/clips/{id}/thumb",
             get(api::get_clip_thumb).head(api::get_clip_thumb),

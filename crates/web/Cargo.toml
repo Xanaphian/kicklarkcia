@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 argon2 = "0.5"
 axum = { version = "0.8", features = ["json", "macros", "query"] }
+blake2 = "0.10"
 getrandom = "0.3"
 kicklarkcia-core = { path = "../core" }
 serde = { version = "1", features = ["derive"] }

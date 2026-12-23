@@ -272,9 +272,7 @@ impl RemoteAccess {
     }
 
     fn new_session(&self) -> Option<String> {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).ok()?;
-        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let token = random_token()?;
         let mut sessions = self.sessions.lock().ok()?;
         let now = Instant::now();
         sessions.retain(|_, until| *until > now);
@@ -299,6 +297,13 @@ impl RemoteAccess {
             sessions.remove(token);
         }
     }
+}
+
+/// 256 random bits as 64 hex digits.
+pub(crate) fn random_token() -> Option<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn hash_password(password: &str) -> Option<String> {
@@ -464,7 +469,9 @@ async fn handle_public(public: PublicState, mut req: Request) -> Response {
         _ => {}
     }
 
-    if !signed_in {
+    // Checks its own token, and gives nothing but the list of clips.
+    let for_receiver = reading && path == "/api/receiver/clips";
+    if !signed_in && !for_receiver {
         return if reading && path == "/" {
             redirect(&format!("{}/giris", config.base_path))
         } else {
@@ -580,7 +587,7 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 
-fn now_sec() -> i64 {
+pub(crate) fn now_sec() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)

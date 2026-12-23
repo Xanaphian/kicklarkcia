@@ -4,9 +4,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use kicklarkcia_core::{ApiKeySource, CoreConfig, CoreService};
+use kicklarkcia_core::receiver::{Receiver, ReceiverConfig, RECEIVER_CONFIG_FILE};
+use kicklarkcia_core::{
+    ApiKeySource, CoreConfig, CoreService, FfmpegMedia, LowDiskConfig, OsDiskSpaceChecker,
+    YtDlpKickClient, DEFAULT_MAX_TEMP_MB,
+};
 use kicklarkcia_web::api::{build_startup_warnings, check_tools};
-use kicklarkcia_web::remote::build_public_router;
+use kicklarkcia_web::remote::{build_public_router, RemoteAccess};
 use kicklarkcia_web::{build_router, AppState, DEFAULT_PORT};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -22,6 +26,16 @@ async fn main() -> ExitCode {
         )
         .init();
 
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("al") => return finish(run_receiver().await),
+        Some("sifre") => return finish(set_password().await),
+        Some(other) => {
+            eprintln!("Bilinmeyen komut: {other}\nKullanım: kicklarkcia        siteyi açar\n          kicklarkcia al     klipleri bu bilgisayara indirir\n          kicklarkcia sifre  sitenin internet şifresini belirler");
+            return ExitCode::FAILURE;
+        }
+    }
+
     let port = match read_port() {
         Ok(p) => p,
         Err(msg) => {
@@ -31,7 +45,14 @@ async fn main() -> ExitCode {
     };
 
     let data_dir = read_data_dir();
-    let config = CoreConfig::new(data_dir.clone());
+    let mut config = CoreConfig::new(data_dir.clone());
+    config.low_disk = match read_low_disk() {
+        Ok(mode) => mode,
+        Err(msg) => {
+            eprintln!("Hata: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
     let tools_cfg = config.tools.clone();
     let api_key_source = ApiKeySource::Env;
 
@@ -42,6 +63,13 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if core.is_low_disk() {
+        println!("Az disk modu açık: yayınlar parça parça izlenir, videolar burada saklanmaz.");
+        if let Err(err) = core.clean_leftovers() {
+            warn!(error = %err, "Eski geçici dosyalar silinemedi");
+        }
+    }
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let listener = match TcpListener::bind(addr).await {
@@ -105,6 +133,12 @@ async fn main() -> ExitCode {
         scanner_core.run_scanner_loop(scanner_rx).await;
     });
 
+    let cache_core = core.clone();
+    let cache_rx = shutdown_rx.clone();
+    let cache_handle = tokio::spawn(async move {
+        cache_core.run_cache_loop(cache_rx).await;
+    });
+
     let server_shutdown_tx = shutdown_tx.clone();
     let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
@@ -120,6 +154,7 @@ async fn main() -> ExitCode {
     }
     let _ = worker_handle.await;
     let _ = scanner_handle.await;
+    let _ = cache_handle.await;
 
     if let Err(err) = serve_result {
         error!(error = %err, "HTTP sunucusu hatayla sonlandı");
@@ -159,6 +194,98 @@ async fn start_public_server(state: &AppState) -> Option<JoinHandle<()>> {
             error!(error = %err, "Uzak erişim sunucusu hatayla sonlandı");
         }
     }))
+}
+
+fn finish(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("Hata: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn ask(question: &str) -> Result<String, String> {
+    use std::io::Write;
+    print!("{question} ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(n) if n > 0 => Ok(line.trim().to_string()),
+        _ => Err("Cevap okunamadı.".to_string()),
+    }
+}
+
+/// `kicklarkcia al`: saves new clips on this computer. Asks for its settings the first time.
+async fn run_receiver() -> Result<(), String> {
+    let data_dir = read_data_dir();
+    let config = match ReceiverConfig::load(&data_dir).map_err(|e| e.to_string())? {
+        Some(config) => config,
+        None => {
+            println!("İlk kurulum. Anahtar, sitenin Ayarlar sayfasında oluşturulur.");
+            let url = ask("Sitenin adresi (https://...):")?;
+            let token = ask("Anahtar:")?;
+            let folder = ask("Kliplerin ineceği klasör (örnek: D:\\Klipler):")?;
+            let padded = ask("Önünde ve sonunda 30 saniye fazlası olan kopya da insin mi? (e/h):")?;
+            let config = ReceiverConfig::new(
+                &url,
+                &token,
+                PathBuf::from(folder),
+                padded.eq_ignore_ascii_case("e"),
+            )
+            .map_err(|e| e.to_string())?;
+            config.save(&data_dir).map_err(|e| e.to_string())?;
+            config
+        }
+    };
+    println!("Klipler buraya iniyor: {}", config.folder.display());
+    println!(
+        "Ayarları değiştirmek için {} dosyasını sil ve yeniden başlat.",
+        data_dir.join(RECEIVER_CONFIG_FILE).display()
+    );
+    let tools = CoreConfig::new(data_dir.clone()).tools;
+    let receiver = Receiver::new(
+        config,
+        &data_dir,
+        Arc::new(YtDlpKickClient::new(&tools)),
+        Arc::new(OsDiskSpaceChecker),
+        FfmpegMedia::new(&tools),
+    )
+    .map_err(|e| e.to_string())?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_ctrl_c().await;
+        let _ = shutdown_tx.send(true);
+    });
+    Arc::new(receiver).run(shutdown_rx).await;
+    Ok(())
+}
+
+/// `kicklarkcia sifre`: for a server without a screen. A running site has to be restarted.
+async fn set_password() -> Result<(), String> {
+    let data_dir = read_data_dir();
+    std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+    let password = ask("Sitenin yeni şifresi (yazarken görünür):")?;
+    RemoteAccess::load(&data_dir).set_password(password).await?;
+    println!("Şifre kaydedildi. Site açıksa kapatıp yeniden aç.");
+    Ok(())
+}
+
+fn read_low_disk() -> Result<Option<LowDiskConfig>, String> {
+    let read = |name| std::env::var(name).unwrap_or_default().trim().to_string();
+    match read("KICKLARKCIA_AZ_DISK").as_str() {
+        "" | "0" => return Ok(None),
+        "1" => {}
+        _ => return Err("KICKLARKCIA_AZ_DISK 0 ya da 1 olmalıdır.".to_string()),
+    }
+    let mb = match read("KICKLARKCIA_GECICI_MB").as_str() {
+        "" => DEFAULT_MAX_TEMP_MB,
+        raw => raw
+            .parse()
+            .map_err(|_| "KICKLARKCIA_GECICI_MB bir sayı olmalıdır.".to_string())?,
+    };
+    LowDiskConfig::from_mb(mb).map(Some)
 }
 
 fn read_port() -> Result<u16, String> {

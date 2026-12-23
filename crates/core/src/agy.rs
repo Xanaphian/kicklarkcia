@@ -130,6 +130,8 @@ pub struct AgyConfig {
     pub usage_timeout: Duration,
     pub unknown_quota_wait: Duration,
     pub max_validation_retries: usize,
+    /// Delete what agy keeps of our own runs: a copy of each piece, about 10 MB.
+    pub delete_runs: bool,
 }
 
 impl Default for AgyConfig {
@@ -141,6 +143,7 @@ impl Default for AgyConfig {
             usage_timeout: DEFAULT_AGY_USAGE_TIMEOUT,
             unknown_quota_wait: DEFAULT_QUOTA_UNKNOWN_WAIT,
             max_validation_retries: DEFAULT_AGY_MAX_RETRIES,
+            delete_runs: false,
         }
     }
 }
@@ -245,9 +248,43 @@ impl AgyAnalyzer {
             .runner
             .run_analyze(&self.config.agy_path, args, cwd, self.config.outer_timeout)
             .await;
+        if self.config.delete_runs {
+            if let Some(id) = res.as_ref().ok().and_then(|out| run_id(&out.stdout)) {
+                self.delete_run(id).await;
+            }
+        }
         *last_finished = Some(Instant::now());
         res
     }
+
+    /// Uses agy's own command and names exactly one conversation, the one we just started.
+    async fn delete_run(&self, id: String) {
+        let args: Vec<OsString> = vec![
+            "conversations".into(),
+            "clean".into(),
+            "--yes".into(),
+            id.into(),
+        ];
+        let res = self
+            .runner
+            .run_usage(&self.config.agy_path, &args, self.config.usage_timeout)
+            .await;
+        match res {
+            Ok(out) if out.success => {}
+            Ok(out) => warn!(error = %out.stderr_tail, "agy kaydı silinemedi"),
+            Err(err) => warn!(error = %err, "agy kaydı silinemedi"),
+        }
+    }
+}
+
+/// The conversation id agy announces in its first event.
+fn run_id(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["event"] == "init")
+        .find_map(|event| event["conversation_id"].as_str().map(str::to_string))
+        .filter(|id| crate::settings::validate_uuid(id).is_ok())
 }
 
 #[async_trait]
