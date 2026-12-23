@@ -46,6 +46,7 @@ jobs:
       - name: Show failed tests on the run's page
         if: failure()
         run: |
+          set +e # a search without a match is fine
           { grep -A12 -E '^---- .* stdout ----|^error' test.log; grep 'running for over' test.log; tail -n 5 test.log; cat running.log; } | head -c 6000 |
             sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g;s/^/::error::/'
       - run: cargo build --release
