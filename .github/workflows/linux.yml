@@ -6,6 +6,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
@@ -36,11 +40,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         shell: bash
-        run: cargo test --workspace --no-fail-fast 2>&1 | tee test.log
+        run: |
+          cargo test --workspace --no-run
+          timeout 400 cargo test --workspace --no-fail-fast 2>&1 | tee test.log || { ps -eo etimes,args | grep '[f]fmpeg' | cut -c1-600 >> running.log; exit 1; }
       - name: Show failed tests on the run's page
         if: failure()
         run: |
-          grep -A12 -E '^---- .* stdout ----|^error' test.log | head -c 6000 |
+          { grep -A12 -E '^---- .* stdout ----|^error' test.log; grep 'running for over' test.log; tail -n 5 test.log; cat running.log; } | head -c 6000 |
             sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g;s/^/::error::/'
       - run: cargo build --release
       - name: Size of the program
