@@ -182,6 +182,10 @@ impl CoreService {
         })
     }
 
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     pub fn section_margin_sec(&self) -> f64 {
         self.section_margin_sec
     }

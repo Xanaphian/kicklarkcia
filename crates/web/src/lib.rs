@@ -1,5 +1,6 @@
 pub mod api;
 pub mod range;
+pub mod remote;
 pub mod security;
 pub mod static_files;
 
@@ -8,12 +9,13 @@ use std::sync::{Arc, RwLock};
 
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 use kicklarkcia_core::{ApiKeySource, CoreService};
 use tokio::sync::{broadcast, watch};
 
 use crate::api::{RecutState, SourcePrepareState, ToolsStatus, WebEvent};
+use crate::remote::RemoteAccess;
 use crate::security::security_middleware;
 
 pub const DEFAULT_PORT: u16 = 4950;
@@ -29,6 +31,7 @@ pub struct AppState {
     pub prepare_states: Arc<RwLock<HashMap<i64, SourcePrepareState>>>,
     pub web_events_tx: broadcast::Sender<WebEvent>,
     pub shutdown_tx: watch::Sender<bool>,
+    pub remote: Arc<RemoteAccess>,
 }
 
 impl AppState {
@@ -50,6 +53,7 @@ impl AppState {
         shutdown_tx: watch::Sender<bool>,
     ) -> Self {
         let (web_events_tx, _) = broadcast::channel(64);
+        let remote = Arc::new(RemoteAccess::load(core.data_dir()));
         Self {
             core,
             port,
@@ -59,11 +63,25 @@ impl AppState {
             prepare_states: Arc::new(RwLock::new(HashMap::new())),
             web_events_tx,
             shutdown_tx,
+            remote,
         }
     }
 }
 
+/// Router for the local site at `127.0.0.1`, without a login.
 pub fn build_router(state: AppState) -> Router {
+    app_routes()
+        .route("/api/remote", get(remote::local_status))
+        .route("/api/remote/password", put(remote::local_set_password))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_middleware,
+        ))
+        .with_state(state)
+}
+
+/// Pages and API shared by the local and the public site; callers add their own access checks.
+pub(crate) fn app_routes() -> Router<AppState> {
     Router::new()
         // Static assets (embedded in binary)
         .route("/", get(static_files::index_html))
@@ -125,11 +143,6 @@ pub fn build_router(state: AppState) -> Router {
         )
         .fallback(not_found_handler)
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            security_middleware,
-        ))
-        .with_state(state)
 }
 
 async fn not_found_handler() -> impl axum::response::IntoResponse {

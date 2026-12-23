@@ -1,0 +1,12 @@
+{
+  // Kopyasını wrangler.jsonc adıyla kaydedip service_id değerini yaz (o dosya git'e girmez).
+  "name": "larkcia-klip",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "routes": [
+    { "pattern": "xanaphian.com/larkcia", "zone_name": "xanaphian.com" },
+    { "pattern": "xanaphian.com/larkcia/*", "zone_name": "xanaphian.com" }
+  ],
+  "vpc_services": [{ "binding": "APP", "service_id": "VPC_SERVICE_ID" }]
+}

@@ -963,6 +963,9 @@ pub async fn events_sse(State(state): State<AppState>) -> impl IntoResponse {
     let mut web_rx = state.web_events_tx.subscribe();
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    // A proxy may hold the response back until the first bytes; without them the page would
+    // look disconnected for up to 15 seconds.
+    let _ = tx.try_send(Ok(Event::default().comment("ok")));
 
     if *shutdown_rx.borrow() {
         drop(tx);

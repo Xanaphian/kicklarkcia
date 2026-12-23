@@ -74,6 +74,7 @@ Türkçe, koyu tema, telefonda da düzgün.
 - `GEMINI_API_KEY` isteğe bağlıdır ve yalnızca ortam değişkeninden okunur; loga, arayüze, repoya girmez.
   Repo herkese açık: `.env`, `data/` ve videolar `.gitignore`'da.
 - Sunucu yalnızca `127.0.0.1` dinler; durum değiştiren istekte `Origin` denetlenir.
+- İnternetten erişim ayrı bir yerel porttadır (`uzak-erisim.json`): her istek oturum ister, `Host`/`Origin` ayarlanan adresle birebir eşleşir, şifre yalnızca yerel siteden değiştirilir.
 - Dosya yolları veritabanı kimliğinden türetilir, istekten alınmaz.
 - Klipler hiçbir yerde kendiliğinden paylaşılmaz.
 

@@ -1,3 +1,10 @@
 [workspace]
 members = ["crates/core", "crates/web"]
 resolver = "2"
+
+# Password hashing is slow on purpose; without this it takes seconds in test builds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

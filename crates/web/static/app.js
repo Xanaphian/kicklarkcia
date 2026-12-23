@@ -244,7 +244,7 @@ function connectEvents() {
     eventSource = null;
   }
 
-  const es = new EventSource("/api/events");
+  const es = new EventSource("api/events");
   eventSource = es;
 
   es.addEventListener("open", () => {
@@ -269,6 +269,8 @@ function connectEvents() {
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
         connectEvents();
+        // Leads to the login page if the session has ended.
+        refreshStatus();
       }, 2500);
     }
   });

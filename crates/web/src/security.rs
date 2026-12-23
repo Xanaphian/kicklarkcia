@@ -1,5 +1,6 @@
 use axum::body::Body;
 use axum::extract::State;
+use axum::http::header::AsHeaderName;
 use axum::http::header::{
     HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN,
     REFERRER_POLICY, TRANSFER_ENCODING, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
@@ -88,7 +89,7 @@ fn is_valid_origin(headers: &axum::http::HeaderMap, port: u16) -> bool {
     raw.eq_ignore_ascii_case(&expected_ip) || raw.eq_ignore_ascii_case(&expected_local)
 }
 
-fn is_allowed_json_body(headers: &axum::http::HeaderMap) -> bool {
+pub(crate) fn is_allowed_json_body(headers: &axum::http::HeaderMap) -> bool {
     if let Some(ct_val) = headers.get(CONTENT_TYPE) {
         let Ok(ct_str) = ct_val.to_str() else {
             return false;
@@ -115,7 +116,20 @@ fn is_allowed_json_body(headers: &axum::http::HeaderMap) -> bool {
     true
 }
 
-fn json_error(status: StatusCode, message: &str) -> Response {
+/// Value of a header that is present exactly once.
+pub(crate) fn single_header(
+    headers: &axum::http::HeaderMap,
+    name: impl AsHeaderName,
+) -> Option<&str> {
+    let mut all = headers.get_all(name).iter();
+    let first = all.next()?;
+    if all.next().is_some() {
+        return None;
+    }
+    first.to_str().ok()
+}
+
+pub(crate) fn json_error(status: StatusCode, message: &str) -> Response {
     let body = serde_json::to_string(&json!({ "error": message }))
         .unwrap_or_else(|_| r#"{"error":"İstek reddedildi."}"#.to_string());
     (

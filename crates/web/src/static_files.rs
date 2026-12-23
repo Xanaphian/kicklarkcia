@@ -12,6 +12,8 @@ const CLIPS_JS: &str = include_str!("../static/clips.js");
 const EDITOR_JS: &str = include_str!("../static/editor.js");
 const RECORDINGS_JS: &str = include_str!("../static/recordings.js");
 const SETTINGS_JS: &str = include_str!("../static/settings.js");
+const LOGIN_HTML: &str = include_str!("../static/login.html");
+const LOGIN_JS: &str = include_str!("../static/login.js");
 const FAVICON_SVG: &str = include_str!("../static/favicon.svg");
 
 fn js_response(body: &'static str) -> Response {
@@ -28,7 +30,19 @@ fn js_response(body: &'static str) -> Response {
         .into_response()
 }
 
+pub async fn login_js() -> Response {
+    js_response(LOGIN_JS)
+}
+
 pub async fn index_html() -> Response {
+    html_response(INDEX_HTML)
+}
+
+pub async fn login_html() -> Response {
+    html_response(LOGIN_HTML)
+}
+
+fn html_response(body: &'static str) -> Response {
     (
         [
             (
@@ -37,7 +51,7 @@ pub async fn index_html() -> Response {
             ),
             (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
         ],
-        INDEX_HTML,
+        body,
     )
         .into_response()
 }

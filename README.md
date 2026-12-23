@@ -75,9 +75,22 @@ Varsayılan olarak tüm çalışma verileri `data/` klasörü altında (veya `KI
 - `data/thumbs/`: 16:9 küçük resimler ve 24 karelik zaman çizgisi film şeritleri (klip silinince temizlenir)
 - `data/work/`: Analiz ve bölüm indirme sırasında kullanılan geçici dosyalar (iş bitince temizlenir)
 
+## İnternetten erişim (isteğe bağlı)
+
+Site, `xanaphian.com/larkcia` gibi bir adresten şifreyle açılabilir. Yerel site (`4950`) bundan etkilenmez ve şifre istemez.
+
+1. Veri klasörüne `uzak-erisim.json` dosyasını koyun ve siteyi yeniden başlatın:
+   `{ "public_url": "https://ornek.com/larkcia", "port": 4952 }`
+2. Yerel sitede **Ayarlar → İnternetten erişim** bölümünden şifreyi yazın. Şifre yokken kimse giremez.
+3. `cloudflare/` klasöründeki Worker'ı, Cloudflare Tunnel üzerinden `127.0.0.1:4952` adresine bağlayın. Tünel **yalnızca bu porta** bağlanmalıdır; `4950` şifresizdir.
+
+- Bu porta gelen her istek oturum ister; yalnızca giriş sayfası ve onun dosyaları açıktır.
+- Şifrenin argon2id özeti ve yanlış deneme sayıları `uzak-giris.json` dosyasında durur. Oturumlar bellektedir: 7 gün sürer, site yeniden başlayınca ya da şifre değişince biter.
+- Aynı adresten 5, toplamda 20 yanlış denemeden sonra giriş durur; bekleme her yanlışta ikiye katlanır (en çok 24 ve 6 saat) ve yeniden başlatınca sıfırlanmaz. Yeni şifre yazmak beklemeyi kaldırır.
+
 ## Güvenlik notları
 
-- Sunucu yalnızca `127.0.0.1` arayüzüne bağlanır; dış ağdan erişilmez.
+- Sunucu yalnızca `127.0.0.1` arayüzüne bağlanır; dış ağdan ancak yukarıdaki şifreli port bir tünelle açılırsa erişilir.
 - Tüm isteklerde `Host` başlığı (`127.0.0.1:<port>` veya `localhost:<port>`) doğrulanır.
 - Durum değiştiren (`POST`, `PUT`, `DELETE`) isteklerde aynı yerel `Origin` başlığı zorunludur.
 - Video, küçük resim ve indirme dosya yolları istek parametresinden değil, yalnızca veritabanı kimliğinden türetilir.

@@ -11,3 +11,5 @@ data/
 *.db-wal
 *.sqlite
 *.sqlite3
+/cloudflare/wrangler.jsonc
+/cloudflare/.wrangler/

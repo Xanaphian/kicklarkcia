@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use kicklarkcia_core::{ApiKeySource, CoreConfig, CoreService};
 use kicklarkcia_web::api::{build_startup_warnings, check_tools};
+use kicklarkcia_web::remote::build_public_router;
 use kicklarkcia_web::{build_router, AppState, DEFAULT_PORT};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -88,6 +90,7 @@ async fn main() -> ExitCode {
         tools_status,
         shutdown_tx.clone(),
     );
+    let public_server = start_public_server(&state).await;
     let router = build_router(state);
 
     let worker_core = core.clone();
@@ -112,6 +115,9 @@ async fn main() -> ExitCode {
         .await;
 
     let _ = shutdown_tx.send(true);
+    if let Some(handle) = public_server {
+        let _ = handle.await;
+    }
     let _ = worker_handle.await;
     let _ = scanner_handle.await;
 
@@ -123,6 +129,36 @@ async fn main() -> ExitCode {
 
     info!("kicklarkcia temiz biçimde kapatıldı");
     ExitCode::SUCCESS
+}
+
+/// Opens the listener for the tunnel if `uzak-erisim.json` is there. The local site works anyway.
+async fn start_public_server(state: &AppState) -> Option<JoinHandle<()>> {
+    if let Some(err) = state.remote.config_error() {
+        eprintln!("Uyarı: {err}");
+    }
+    let config = state.remote.config()?.clone();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config.port);
+    let listener = match TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("Uyarı: Uzak erişim açılamadı ({addr}): {err}");
+            return None;
+        }
+    };
+    println!("Uzak erişim (şifreli): {}", config.public_url());
+    let mut shutdown = state.shutdown_tx.subscribe();
+    let router = build_public_router(state.clone(), config);
+    Some(tokio::spawn(async move {
+        let stop = async move {
+            let _ = shutdown.wait_for(|stop| *stop).await;
+        };
+        if let Err(err) = axum::serve(listener, router)
+            .with_graceful_shutdown(stop)
+            .await
+        {
+            error!(error = %err, "Uzak erişim sunucusu hatayla sonlandı");
+        }
+    }))
 }
 
 fn read_port() -> Result<u16, String> {

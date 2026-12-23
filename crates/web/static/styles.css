@@ -1,6 +1,6 @@
 @font-face {
   font-family: "Rubik";
-  src: url("/static/rubik.ttf") format("truetype");
+  src: url("rubik.ttf") format("truetype");
   font-weight: 300 900;
   font-style: normal;
   font-display: swap;
@@ -1829,4 +1829,45 @@ input[type="checkbox"] {
   .player-controls .btn {
     padding-inline: 10px;
   }
+}
+
+/* Login page and remote access settings */
+.login {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.login-form {
+  width: min(100%, 340px);
+  display: grid;
+  gap: 20px;
+}
+
+.login-form .wordmark {
+  margin: 0;
+  font-size: 24px;
+}
+
+.login-form .btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.login-error {
+  margin: 0;
+  min-height: 1.4em;
+  color: var(--danger);
+}
+
+.remote-access {
+  max-width: 680px;
+}
+
+.remote-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
 }

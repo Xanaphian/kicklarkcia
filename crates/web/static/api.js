@@ -17,6 +17,10 @@ async function requestJson(url, options = {}) {
       data = null;
     }
   }
+  if (resp.status === 401) {
+    // Only the public address asks for a login.
+    window.location.replace("giris");
+  }
   if (!resp.ok) {
     const message =
       (data && typeof data.error === "string" && data.error) ||
@@ -29,43 +33,43 @@ async function requestJson(url, options = {}) {
 }
 
 export function getStatus() {
-  return requestJson("/api/status");
+  return requestJson("api/status");
 }
 
 export function getRecordings() {
-  return requestJson("/api/recordings");
+  return requestJson("api/recordings");
 }
 
 export function scanRecordings() {
-  return requestJson("/api/recordings/scan", { method: "POST" });
+  return requestJson("api/recordings/scan", { method: "POST" });
 }
 
 export function enqueueRecording(id) {
-  return requestJson(`/api/recordings/${id}/enqueue`, { method: "POST" });
+  return requestJson(`api/recordings/${id}/enqueue`, { method: "POST" });
 }
 
 export function retryRecording(id) {
-  return requestJson(`/api/recordings/${id}/retry`, { method: "POST" });
+  return requestJson(`api/recordings/${id}/retry`, { method: "POST" });
 }
 
 export function getClips(recordingId = null) {
   const qs = recordingId ? `?recording_id=${encodeURIComponent(recordingId)}` : "";
-  return requestJson(`/api/clips${qs}`);
+  return requestJson(`api/clips${qs}`);
 }
 
 export function getClip(id) {
-  return requestJson(`/api/clips/${id}`);
+  return requestJson(`api/clips/${id}`);
 }
 
 export function recutClip(id, payload) {
-  return requestJson(`/api/clips/${id}/recut`, {
+  return requestJson(`api/clips/${id}/recut`, {
     method: "POST",
     body: JSON.stringify(payload),
   });
 }
 
 export function deleteClip(id) {
-  return requestJson(`/api/clips/${id}`, { method: "DELETE" });
+  return requestJson(`api/clips/${id}`, { method: "DELETE" });
 }
 
 export function prepareClipSource(id, range = null) {
@@ -73,15 +77,15 @@ export function prepareClipSource(id, range = null) {
   if (range) {
     opts.body = JSON.stringify(range);
   }
-  return requestJson(`/api/clips/${id}/source/prepare`, opts);
+  return requestJson(`api/clips/${id}/source/prepare`, opts);
 }
 
 export function getSettings() {
-  return requestJson("/api/settings");
+  return requestJson("api/settings");
 }
 
 export function updateSettings(settings) {
-  return requestJson("/api/settings", {
+  return requestJson("api/settings", {
     method: "PUT",
     body: JSON.stringify(settings),
   });
@@ -89,28 +93,43 @@ export function updateSettings(settings) {
 
 export function clipThumbUrl(clip) {
   const v = encodeURIComponent(clip.updated_at || 0);
-  return `/api/clips/${clip.id}/thumb?v=${v}`;
+  return `api/clips/${clip.id}/thumb?v=${v}`;
 }
 
 export function clipStripUrl(clip) {
   const v = encodeURIComponent(clip.updated_at || 0);
-  return `/api/clips/${clip.id}/strip?v=${v}`;
+  return `api/clips/${clip.id}/strip?v=${v}`;
 }
 
 export function clipSourceUrl(clip) {
   const v = encodeURIComponent(clip.updated_at || 0);
-  return `/api/clips/${clip.id}/source?v=${v}`;
+  return `api/clips/${clip.id}/source?v=${v}`;
 }
 
 export function clipVideoUrl(clip) {
   const v = encodeURIComponent(clip.updated_at || 0);
-  return `/api/clips/${clip.id}/video?v=${v}`;
+  return `api/clips/${clip.id}/video?v=${v}`;
 }
 
 export function clipDownloadUrl(clip) {
-  return `/api/clips/${clip.id}/download`;
+  return `api/clips/${clip.id}/download`;
 }
 
 export function clipSourceDownloadUrl(clip) {
-  return `/api/clips/${clip.id}/source/download`;
+  return `api/clips/${clip.id}/source/download`;
+}
+
+export function getRemote() {
+  return requestJson("api/remote");
+}
+
+export function setRemotePassword(password) {
+  return requestJson("api/remote/password", {
+    method: "PUT",
+    body: JSON.stringify({ password }),
+  });
+}
+
+export function signOut() {
+  return requestJson("api/logout", { method: "POST" });
 }

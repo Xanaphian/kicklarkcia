@@ -1,4 +1,4 @@
-import { getSettings, updateSettings } from "./api.js";
+import { getRemote, getSettings, setRemotePassword, signOut, updateSettings } from "./api.js";
 import { el, makeButton, setButtonBusy } from "./format.js";
 import { createIcon } from "./icons.js";
 
@@ -12,6 +12,95 @@ export function createSettingsView(ctx) {
   let destroyed = false;
 
   const refs = {};
+  const remoteSection = el("section", "settings-group remote-access");
+  remoteSection.hidden = true;
+  loadRemote();
+
+  /** Kept outside render(), so a half-typed password survives saving other settings. */
+  async function loadRemote() {
+    let info;
+    try {
+      info = await getRemote();
+    } catch {
+      return;
+    }
+    if (destroyed) return;
+    remoteSection.replaceChildren(el("h2", "settings-group-title", "İnternetten erişim"));
+    remoteSection.hidden = false;
+
+    if (info.remote) {
+      const out = makeButton({
+        variant: "secondary",
+        label: "Çıkış yap",
+        onClick: async () => {
+          await signOut().catch(() => {});
+          window.location.replace("giris");
+        },
+      });
+      const row = el("div", "remote-actions");
+      row.appendChild(out);
+      remoteSection.appendChild(row);
+      return;
+    }
+
+    let text = "Şu an kapalı. Siteye yalnızca bu bilgisayardan girilebilir.";
+    if (info.public_url) {
+      text = info.password_set
+        ? `Açık: ${info.public_url}`
+        : `${info.public_url} adresine şifre belirlenene kadar kimse giremez.`;
+    }
+    if (info.locked_sec > 0) {
+      text += " Çok fazla yanlış deneme olduğu için giriş geçici olarak durdu. Yeni şifre yazmak bunu kaldırır.";
+    }
+    remoteSection.appendChild(el("p", "field-hint", text));
+
+    const form = el("form", "form-field");
+    const label = el("label", "field-label", info.password_set ? "Yeni şifre" : "Şifre");
+    label.htmlFor = "set-remote-password";
+    const input = el("input", "input");
+    input.type = "password";
+    input.id = "set-remote-password";
+    input.autocomplete = "new-password";
+    input.minLength = 6;
+    input.maxLength = 128;
+    input.required = true;
+    const button = makeButton({ variant: "secondary", label: "Şifreyi kaydet" });
+    button.type = "submit";
+    const show = makeButton({
+      variant: "quiet",
+      label: "Göster",
+      onClick: () => {
+        const hidden = input.type === "password";
+        input.type = hidden ? "text" : "password";
+        show.textContent = hidden ? "Gizle" : "Göster";
+      },
+    });
+    const row = el("div", "remote-actions");
+    row.append(button, show);
+    form.append(
+      label,
+      input,
+      el(
+        "p",
+        "field-hint",
+        "En az 6 karakter. Şifreyi bilen herkes klipleri görebilir, düzenleyebilir ve silebilir; uzun bir şifre seç. Değiştirince herkesin yeniden giriş yapması gerekir."
+      ),
+      row
+    );
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      setButtonBusy(button, true, "Kaydediliyor…");
+      try {
+        await setRemotePassword(input.value);
+        ctx.toast("Şifre kaydedildi.");
+        loadRemote();
+      } catch (err) {
+        ctx.toast(err.message || "Şifre kaydedilemedi.", true);
+        setButtonBusy(button, false);
+      }
+    });
+    remoteSection.appendChild(form);
+  }
 
   function isDirty() {
     if (!saved || !draft) return false;
@@ -316,6 +405,7 @@ export function createSettingsView(ctx) {
     g4.appendChild(grid4);
     form.appendChild(g4);
     container.appendChild(form);
+    container.appendChild(remoteSection);
 
     // Sticky save bar — shown ONLY when something changed
     const saveBar = el("div", "sticky-savebar");
