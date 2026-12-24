@@ -1,6 +1,7 @@
 import { enqueueRecording, retryRecording, scanRecordings } from "./api.js";
 import {
   el,
+  formatDayAndTime,
   formatShortDuration,
   formatStepName,
   formatStreamDateTime,
@@ -196,8 +197,11 @@ export function createRecordingsView(ctx) {
       progRow.append(track, el("span", "rec-progress-pct", `%${pct}`));
       detail.appendChild(progRow);
 
-      if (rec.progress_message) {
-        const note = el("p", "rec-note", rec.progress_message);
+      const noteText = isQuotaPaused
+        ? `Antigravity kotası doldu. Devam edeceği zaman: ${formatDayAndTime(rec.quota_resume_at)}`
+        : rec.progress_message;
+      if (noteText) {
+        const note = el("p", "rec-note", noteText);
         if (isQuotaPaused) note.classList.add("is-warning");
         detail.appendChild(note);
       }

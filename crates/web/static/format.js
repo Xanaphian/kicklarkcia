@@ -82,6 +82,14 @@ export function formatStreamDateTime(unixSec) {
   return `${day} ${month} ${year}, ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
+/** "26 Aralık Cumartesi, saat 04:39", in the viewer's own time zone. */
+export function formatDayAndTime(unixSec) {
+  const d = new Date(unixSec * 1000);
+  const day = d.toLocaleDateString("tr-TR", { day: "numeric", month: "long" });
+  const weekday = d.toLocaleDateString("tr-TR", { weekday: "long" });
+  return `${day} ${weekday}, saat ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
 export function formatStepName(status) {
   switch (status) {
     case "downloading":
